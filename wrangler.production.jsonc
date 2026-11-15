@@ -7,6 +7,7 @@
   "preview_urls": false,
   "vars": {
     "ADMIN_ORIGIN": "https://thichmacdep.com.vn",
+    "IMAGE_PUBLIC_BASE_URL": "https://images.thichmacdep.com.vn/",
   },
   "d1_databases": [
     {
@@ -14,6 +15,12 @@
       "database_name": "thichmacdep-prod",
       "database_id": "585823c1-dcc4-470c-bff9-e6377bf691e0",
       "migrations_dir": "drizzle/migrations",
+    },
+  ],
+  "r2_buckets": [
+    {
+      "binding": "IMAGES",
+      "bucket_name": "thichmacdep-r2-prod",
     },
   ],
 }
