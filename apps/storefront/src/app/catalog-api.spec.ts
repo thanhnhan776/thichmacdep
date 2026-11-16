@@ -51,11 +51,13 @@ describe('catalog API browser', () => {
     const api = TestBed.inject(CatalogApi), http = TestBed.inject(HttpTestingController);
     const image = { id: 'i', url: '/i.jpg', altText: null, position: 2, privateKey: 'secret' };
     const variant = { id: 'v', sku: null, name: 'Variant', attributesJson: null, priceMinor: null };
-    const body = { id: 'p', sku: null, slug: 'p', name: 'Product', shortDescription: null, description: null, brandName: null, priceMinor: null, currency: 'VND', website: { seoTitle: null, seoDescription: null, marketingDescription: null, isFeatured: false, displayOrder: 0 }, images: [image], variants: [{ ...variant, description: 'Variant description', images: [image] }, { ...variant, id: 'old' }], categories: [] };
+    const body = { id: 'p', sku: null, slug: 'p', name: 'Product', shortDescription: null, description: null, brandName: null, priceMinor: null, currency: 'VND', website: { seoTitle: null, seoDescription: null, marketingDescription: null, isFeatured: false, displayOrder: 0 }, images: [image], variants: [{ ...variant, customName: 'Custom', description: 'Variant description', images: [image] }, { ...variant, id: 'old' }], categories: [] };
     const pending = api.product('p'); http.expectOne('/api/products/p').flush(body);
     const result = await pending;
     expect(result?.variants[0].images).toEqual([{ id: 'i', url: '/i.jpg', altText: null, position: 2 }]);
     expect(result?.variants[1].images).toBeUndefined();
+    expect(result?.variants[0].customName).toBe('Custom');
+    expect(result?.variants[1].customName).toBeUndefined();
     expect(result?.variants.map(item => item.description)).toEqual(['Variant description', null]);
     const invalidDescription = api.product('p'); http.expectOne('/api/products/p').flush({ ...body, variants: [{ ...variant, description: 42 }] });
     await expect(invalidDescription).rejects.toThrow();

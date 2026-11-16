@@ -1,5 +1,6 @@
 import { publicImageUrl } from './image-url.ts';
 import { normalizeSearchTerm } from './slugs.ts';
+import { normalizeCustomName } from '../../../shared/search-normalization.ts';
 import { sortGarmentSizes } from '../../../shared/garment-sizes.ts';
 
 /** Public catalog reads. Database errors are propagated to the caller. */
@@ -57,6 +58,7 @@ export interface ProductVariant {
   id: string;
   sku: string | null;
   name: string;
+  customName?: string | null;
   description: string | null;
   attributesJson: string | null;
   priceMinor: number | null;
@@ -88,7 +90,8 @@ type ProductRow = Omit<Product, 'website'> & {
   displayOrder: number;
 };
 
-const PRODUCT_FIELDS = `p.id, p.sku, p.slug, p.name,
+const DISPLAY_PRODUCT_NAME = `COALESCE(NULLIF(trim(p.custom_name, char(9, 10, 11, 12, 13, 32)), ''), p.name)`;
+const PRODUCT_FIELDS = `p.id, p.sku, p.slug, ${DISPLAY_PRODUCT_NAME} AS name,
   p.short_description AS shortDescription, p.description, p.brand_name AS brandName,
   p.price_minor AS priceMinor, p.currency,
   w.seo_title AS seoTitle, w.seo_description AS seoDescription,
@@ -118,8 +121,9 @@ function productFilters(input: ProductListInput): { where: string; args: string[
     // Unicode reliably nor removes Vietnamese tone marks. Slugs already use
     // the same accent-folding rules, so use them as a second searchable form.
     const normalized = normalizeSearchTerm(input.keyword);
-    conditions.push(`(p.name LIKE ? ESCAPE '\\' OR p.sku LIKE ? ESCAPE '\\'${normalized ? " OR p.slug LIKE ? ESCAPE '\\'" : ''})`);
-    args.push(pattern, pattern, ...(normalized ? [`%${normalized.replace(/[\\%_]/g, '\\$&')}%`] : []));
+    const custom = normalizeCustomName(input.keyword);
+    conditions.push(`(${DISPLAY_PRODUCT_NAME} LIKE ? ESCAPE '\\' OR p.name LIKE ? ESCAPE '\\' OR p.sku LIKE ? ESCAPE '\\'${normalized ? " OR p.slug LIKE ? ESCAPE '\\'" : ''}${custom ? " OR p.custom_name_search LIKE ? ESCAPE '\\'" : ''})`);
+    args.push(pattern, pattern, pattern, ...(normalized ? [`%${normalized.replace(/[\\%_]/g, '\\$&')}%`] : []), ...(custom ? [`%${custom.replace(/[\\%_]/g, '\\$&')}%`] : []));
   }
   if (input.category) {
     conditions.push(`EXISTS (SELECT 1 FROM product_category pc JOIN categories c ON c.id = pc.category_id
@@ -137,8 +141,8 @@ export async function listProducts(db: D1Database, input: ProductListInput, imag
     newest: 'p.created_at DESC, p.id ASC',
     'price-asc': 'p.price_minor IS NULL, p.price_minor ASC, p.id ASC',
     'price-desc': 'p.price_minor IS NULL, p.price_minor DESC, p.id ASC',
-    'name-asc': 'p.name COLLATE NOCASE ASC, p.id ASC',
-    'name-desc': 'p.name COLLATE NOCASE DESC, p.id ASC',
+    'name-asc': `${DISPLAY_PRODUCT_NAME} COLLATE NOCASE ASC, p.id ASC`,
+    'name-desc': `${DISPLAY_PRODUCT_NAME} COLLATE NOCASE DESC, p.id ASC`,
   };
   if (!(sort in orders)) throw new RangeError('Invalid sort');
   const { where, args } = productFilters(input);
@@ -192,7 +196,7 @@ export async function getProductBySlug(db: D1Database, slug: string, imageBase?:
     db.prepare(`SELECT id, source_url AS url, alt_text AS altText, position
       FROM product_images WHERE product_id = ? ORDER BY position, id`)
       .bind(row.id).all<{ id: string; url: string | null; altText: string | null; position: number }>(),
-    db.prepare(`SELECT id, sku, name, description, attributes_json AS attributesJson, price_minor AS priceMinor
+    db.prepare(`SELECT id, sku, name, custom_name AS customName, description, attributes_json AS attributesJson, price_minor AS priceMinor
       FROM product_variants WHERE product_id = ? AND is_active = 1 ORDER BY name COLLATE NOCASE, id`)
       .bind(row.id).all<Omit<ProductVariant, 'images'>>(),
     db.prepare(`SELECT ${CATEGORY_FIELDS} FROM categories c JOIN product_category pc ON pc.category_id = c.id

@@ -16,7 +16,7 @@ export interface ImportPreview {
 }
 export interface ImportResult { created: number; updated: number }
 export interface AdminProductInput {
-  sku: string | null; slug: string; name: string; description: string | null; brandName: string | null;
+  sku: string | null; slug: string; name: string; customName?: string | null; description: string | null; brandName: string | null;
   priceMinor: number | null; currency: string; isActive: boolean; isTrending: boolean; trendingSortOrder: number;
 }
 export type AdminProductUpdate = Omit<AdminProductInput, 'isTrending' | 'trendingSortOrder'> &
@@ -30,7 +30,7 @@ export interface AdminProductFilters { search?: string; status?: string; trendin
 export interface AdminTrendingProduct { id: string; name: string; slug: string; trendingSortOrder: number; imageUrl?: string | null }
 export interface AdminTrendingSnapshot { products: AdminTrendingProduct[]; version: string }
 export interface AdminImage { id: string; url: string; position: number }
-export interface AdminVariant { id: string; name: string; sku: string | null; description: string | null }
+export interface AdminVariant { id: string; name: string; customName?: string | null; sku: string | null; description: string | null }
 
 @Injectable({ providedIn: 'root' })
 export class AdminApi {
@@ -73,14 +73,17 @@ export class AdminApi {
     const url = id ? `/api/admin/products/${encodeURIComponent(id)}` : '/api/admin/products';
     return firstValueFrom(id ? this.http.put<{ ok: boolean }>(url, product, this.csrf(token)) : this.http.post<{ ok: boolean }>(url, product, this.csrf(token)));
   }
-  deleteProduct(id: string, token: string): Promise<{ ok: boolean }> {
-    return firstValueFrom(this.http.delete<{ ok: boolean }>(`/api/admin/products/${encodeURIComponent(id)}`, this.csrf(token)));
+  deleteProduct(id: string, token: string): Promise<{ ok: boolean; outcome?: 'removed' | 'cleanup_pending'; operationId?: string }> {
+    return firstValueFrom(this.http.delete<{ ok: boolean; outcome?: 'removed' | 'cleanup_pending'; operationId?: string }>(`/api/admin/products/${encodeURIComponent(id)}`, this.csrf(token)));
   }
   variants(id: string): Promise<{ variants: AdminVariant[] }> {
     return firstValueFrom(this.http.get<{ variants: AdminVariant[] }>(`/api/admin/products/${encodeURIComponent(id)}/variants`, this.options));
   }
   saveVariantDescription(id: string, variantId: string, description: string | null, token: string): Promise<{ ok: boolean }> {
     return firstValueFrom(this.http.put<{ ok: boolean }>(`/api/admin/products/${encodeURIComponent(id)}/variants/${encodeURIComponent(variantId)}/description`, { description }, this.csrf(token)));
+  }
+  saveVariantCustomName(id: string, variantId: string, customName: string | null, token: string): Promise<{ ok: boolean }> {
+    return firstValueFrom(this.http.put<{ ok: boolean }>(`/api/admin/products/${encodeURIComponent(id)}/variants/${encodeURIComponent(variantId)}/custom-name`, { customName }, this.csrf(token)));
   }
   images(id: string, variantId?: string): Promise<{ images: AdminImage[]; version?: string }> {
     return firstValueFrom(this.http.get<{ images: AdminImage[]; version?: string }>(this.imagePath(id, variantId), this.options));
@@ -99,8 +102,8 @@ export class AdminApi {
   orderImages(id: string, imageIds: string[], token: string, variantId?: string, version?: string): Promise<{ ok: boolean; version?: string }> {
     return firstValueFrom(this.http.put<{ ok: boolean; version?: string }>(this.imagePath(id, variantId), variantId ? { imageIds, version } : { imageIds }, this.csrf(token)));
   }
-  deleteImage(id: string, imageId: string, token: string): Promise<{ ok: boolean }> {
-    return firstValueFrom(this.http.delete<{ ok: boolean }>(`${this.imagePath(id)}/${encodeURIComponent(imageId)}`, this.csrf(token)));
+  deleteImage(id: string, imageId: string, token: string): Promise<{ ok: boolean; outcome?: 'removed' | 'cleanup_pending'; operationId?: string }> {
+    return firstValueFrom(this.http.delete<{ ok: boolean; outcome?: 'removed' | 'cleanup_pending'; operationId?: string }>(`${this.imagePath(id)}/${encodeURIComponent(imageId)}`, this.csrf(token)));
   }
   private imagePath(id: string, variantId?: string): string {
     return `/api/admin/products/${encodeURIComponent(id)}${variantId ? `/variants/${encodeURIComponent(variantId)}` : ''}/images`;

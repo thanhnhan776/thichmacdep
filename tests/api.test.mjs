@@ -8,8 +8,28 @@ import { fileURLToPath } from 'node:url';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { backfill } from '../scripts/backfill-custom-name-search.ts';
+import { normalizeCustomName } from '../apps/shared/search-normalization.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+
+test('custom name backfill is bounded, resumes after failure, and preserves literal Unicode', async () => {
+  assert.equal(normalizeCustomName('ĐẸP 東京 100%_\\'), 'dep 東京 100%_\\');
+  const rows = Array.from({ length: 101 }, (_, index) => ({ id: String(index), custom_name: `Áo ${index}`, search: null }));
+  let fail = true;
+  const query = async (sql, params) => {
+    if (sql.startsWith('SELECT')) return rows.filter(row => row.search === null).slice(0, params[0]);
+    if (fail && rows[0].search !== null) throw new Error('simulated D1 failure');
+    for (const value of JSON.parse(params[0])) rows.find(row => row.id === value.id).search = value.search;
+    return [];
+  };
+  await assert.rejects(backfill(query), /simulated D1 failure/);
+  assert.equal(rows.filter(row => row.search !== null).length, 100);
+  fail = false;
+  assert.equal(await backfill(query), 1);
+  assert.equal(await backfill(query), 0);
+  assert.equal(rows[100].search, 'ao 100');
+});
 
 async function availablePort() {
   const server = createServer();
@@ -171,6 +191,25 @@ test('local D1 catalog integration', { timeout: 120000 }, async (t) => {
         const page = await get('/api/products?keyword=ao&page=1&pageSize=1');
         assert.equal(page.total, 1);
         await runD1(persistPath, ['execute', 'DB', '--command', "UPDATE products SET name = 'Wide Trousers', slug = 'wide-trousers', sku = 'BTM-WIDE-03' WHERE id = 'prod-wide-trousers';"]);
+      });
+      await t.test('accent-folded custom names respect filters and pages', async () => {
+        await runD1(persistPath, ['execute', 'DB', '--command', `
+          UPDATE products SET custom_name = 'Áo Khoác Đẹp', custom_name_search = 'ao khoac dep' WHERE id = 'prod-linen-shirt';
+          UPDATE products SET custom_name = 'Áo Khoác Mới', custom_name_search = 'ao khoac moi' WHERE id = 'prod-cotton-tee';
+        `]);
+        for (const keyword of ['ao khoac', 'ÁO KHOÁC']) {
+          const query = `/api/products?category=tops&sort=name-asc&keyword=${encodeURIComponent(keyword)}&pageSize=1`;
+          const first = await get(`${query}&page=1`);
+          const second = await get(`${query}&page=2`);
+          assert.equal(first.total, 2);
+          assert.equal(second.total, 2);
+          assert.notEqual(first.items[0].id, second.items[0].id);
+        }
+        assert.deepEqual(slugs(await get('/api/products?keyword=linen')), ['linen-shirt']);
+        assert.deepEqual(slugs(await get('/api/products?keyword=TOP-COTTON')), ['cotton-tee']);
+        assert.deepEqual(slugs(await get('/api/products?keyword=ao%20khoac&category=bottoms')), []);
+        await runD1(persistPath, ['execute', 'DB', '--command', "UPDATE products SET custom_name = NULL, custom_name_search = NULL WHERE id IN ('prod-linen-shirt', 'prod-cotton-tee');"]);
+        assert.deepEqual(slugs(await get('/api/products?keyword=ao%20khoac')), []);
       });
       await t.test('list images and active variant sizes are safe and ordered', async () => {
         const all = await get('/api/products');

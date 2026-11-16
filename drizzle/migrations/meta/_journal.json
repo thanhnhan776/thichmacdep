@@ -85,6 +85,55 @@
       "when": 1794583820092,
       "tag": "0011_burly_shadowcat",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1794760033700,
+      "tag": "0012_wet_epoch",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1794761803551,
+      "tag": "0013_eager_kabuki",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1794762006705,
+      "tag": "0014_safe_morgan_stark",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1794762200299,
+      "tag": "0015_alias_fence",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1794762200300,
+      "tag": "0016_custom_name_search",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1794762553750,
+      "tag": "0017_gallery_removal_proof",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1794763202485,
+      "tag": "0018_product_removal_proof",
+      "breakpoints": true
     }
   ]
 }

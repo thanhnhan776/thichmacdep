@@ -50,6 +50,8 @@ export const products = sqliteTable('products', {
   sku: text('sku'),
   slug: text('slug').notNull(),
   name: text('name').notNull(),
+  customName: text('custom_name'),
+  customNameSearch: text('custom_name_search'),
   shortDescription: text('short_description'),
   description: text('description'),
   brandName: text('brand_name'),
@@ -112,6 +114,40 @@ export const productImages = sqliteTable('product_images', {
   check('product_images_size_nonnegative', sql`${table.sizeBytes} IS NULL OR (typeof(${table.sizeBytes}) = 'integer' AND ${table.sizeBytes} >= 0)`),
 ]);
 
+// Owner is intentionally not a foreign key: claims must survive product deletion.
+export const managedUploads = sqliteTable('managed_uploads', {
+  bucketId: text('bucket_id').notNull(),
+  objectKey: text('object_key').notNull(),
+  sourceUrl: text('source_url').notNull(),
+  ownerProductId: text('owner_product_id'),
+  state: text('state', { enum: ['reserved', 'ready', 'retired'] }).notNull(),
+  createdAt: text('created_at').notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.bucketId, table.objectKey] }),
+  uniqueIndex('managed_uploads_source_url_unique').on(table.sourceUrl),
+  check('managed_uploads_state_valid', sql`${table.state} IN ('reserved', 'ready', 'retired')`),
+]);
+
+// Deletion records deliberately outlive their product and gallery rows.
+export const imageCleanupOperations = sqliteTable('image_cleanup_operations', {
+  id: text('id').primaryKey(),
+  productId: text('product_id').notNull(),
+  imageId: text('image_id'),
+  createdAt: text('created_at').notNull(),
+});
+
+export const imageCleanupIntents = sqliteTable('image_cleanup_intents', {
+  operationId: text('operation_id').notNull().references(() => imageCleanupOperations.id),
+  bucketId: text('bucket_id').notNull(),
+  objectKey: text('object_key').notNull(),
+  state: text('state', { enum: ['pending', 'complete'] }).notNull(),
+  lastError: text('last_error'),
+}, (table) => [
+  primaryKey({ columns: [table.operationId, table.bucketId, table.objectKey] }),
+  uniqueIndex('image_cleanup_intents_object_unique').on(table.bucketId, table.objectKey),
+  check('image_cleanup_intents_state_valid', sql`${table.state} IN ('pending', 'complete')`),
+]);
+
 // Only rows created by XLSX may be removed by XLSX; reused editorial rows
 // remain owned by their original source. Position also records source order.
 export const xlsxProductImages = sqliteTable('xlsx_product_images', {
@@ -133,6 +169,7 @@ export const productVariants = sqliteTable('product_variants', {
   externalVariantId: text('external_variant_id'),
   sku: text('sku'),
   name: text('name').notNull(),
+  customName: text('custom_name'),
   description: text('description'),
   attributesJson: text('attributes_json'),
   priceMinor: integer('price_minor'),

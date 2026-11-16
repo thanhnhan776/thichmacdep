@@ -15,7 +15,13 @@ export default {
       check(category?.parent_id === parent, 'parent not preserved');
       const product = await upsertProduct(db, 'synthetic', { externalId: '1', name: 'Same', sku: 'sku', description: 'description', priceMinor: 20 });
       await db.prepare("INSERT INTO website_product_settings (product_id, seo_title, created_at, updated_at) VALUES (?, 'owner', 'now', 'now')").bind(product).run();
+      // Arrange: owner override on an existing provider record.
+      await db.prepare("UPDATE products SET custom_name = 'Owner name' WHERE id = ?").bind(product).run();
+      // Act: sync changes the provider name.
       check(product === await upsertProduct(db, 'synthetic', { externalId: '1', name: 'Changed', sku: null }), 'product ID changed');
+      // Assert: sync updates the original without replacing the override.
+      const names = await db.prepare('SELECT name, custom_name FROM products WHERE id = ?').bind(product).first<{ name: string; custom_name: string | null }>();
+      check(names?.name === 'Changed' && names.custom_name === 'Owner name', 'sync must preserve custom product name');
       const other = await upsertProduct(db, 'other', { externalId: '1', name: 'Same' });
       const row = await db.prepare('SELECT p.slug, p.sku, p.description, p.price_minor, w.seo_title FROM products p JOIN website_product_settings w ON w.product_id = p.id WHERE p.id = ?').bind(product).first<{ slug: string; sku: string | null; description: string; price_minor: number; seo_title: string }>();
       check(product !== other && row?.slug === 'same', 'identity or slug invalid');

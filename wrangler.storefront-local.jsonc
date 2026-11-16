@@ -6,6 +6,7 @@
   "vars": {
     "IMAGE_PUBLIC_BASE_URL": "http://localhost:4200/api/images/",
     "IMAGE_ALLOW_LOCAL": "true",
+    "IMAGE_BUCKET_ID": "thichmacdep-local",
   },
   "d1_databases": [
     {

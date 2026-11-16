@@ -8,6 +8,8 @@
   "vars": {
     "ADMIN_ORIGIN": "https://thichmacdep.com.vn",
     "IMAGE_PUBLIC_BASE_URL": "https://images.thichmacdep.com.vn/",
+    "IMAGE_BUCKET_ID": "thichmacdep-r2-prod",
+    "IMAGE_CLEANUP_ENABLED": "true",
   },
   "d1_databases": [
     {

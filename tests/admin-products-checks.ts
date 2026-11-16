@@ -1,5 +1,6 @@
 import { createAdminProductRoutes } from '../apps/api/src/routes/admin-products.ts';
 import { getProductBySlug, listProducts } from '../apps/api/src/services/catalog.service.ts';
+import { backfill } from '../scripts/backfill-custom-name-search.ts';
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -9,6 +10,7 @@ export async function checkAdminProducts(db: D1Database, token: string, csrf: st
   const bindings = {
     DB: db, GOOGLE_CLIENT_ID: 'test-client', ADMIN_ORIGIN: 'https://admin.example.test',
     IMAGE_PUBLIC_BASE_URL: 'https://images.example.test/',
+    IMAGE_BUCKET_ID: 'test-products-bucket',
     IMAGES: { head: async (key: string) => key === '12345678-1234-4123-8123-123456789abc.jpg' ? {} : null } as unknown as R2Bucket,
   };
   const routes = createAdminProductRoutes({ clock: () => now });
@@ -54,6 +56,59 @@ export async function checkAdminProducts(db: D1Database, token: string, csrf: st
   const stored = await db.prepare('SELECT id, description, is_trending, trending_sort_order FROM products WHERE sku = ?')
     .bind(product.sku).first<{ id: string; description: string; is_trending: number; trending_sort_order: number }>();
   assert(stored?.description === product.description && stored.is_trending === 1 && stored.trending_sort_order === 3, 'create must persist metadata');
+  // Arrange: a variant owned by the newly created product.
+  await db.prepare("INSERT INTO product_variants (id, product_id, name, is_active) VALUES ('custom-name-test-variant', ?, 'Original variant', 1)").bind(stored.id).run();
+  const customNameVariantPath = `/${stored.id}/variants/custom-name-test-variant/custom-name`;
+  // Act: save names with surrounding whitespace.
+  assert((await request(`/${stored.id}`, write('PUT', { ...product, customName: '  Display product  ' }))).status === 200, 'save product custom name');
+  assert((await request(customNameVariantPath, write('PUT', { customName: '  Display variant  ' }))).status === 200, 'save variant custom name');
+  // Assert: admin and public catalog expose the appropriate original and custom names.
+  const namedAdmin = await (await request(`/${stored.id}`, { headers })).json() as { product: { name: string; customName: string | null } };
+  const namedVariants = await (await request(`/${stored.id}/variants`, { headers })).json() as { variants: Array<{ name: string; customName: string | null }> };
+  const namedPublic = await getProductBySlug(db, product.slug);
+  assert(namedAdmin.product.name === product.name && namedAdmin.product.customName === 'Display product', 'admin retains original and trimmed product name');
+  assert(namedVariants.variants[0]?.name === 'Original variant' && namedVariants.variants[0]?.customName === 'Display variant', 'admin retains original and trimmed variant name');
+  assert(namedPublic?.name === 'Display product' && namedPublic.variants[0]?.customName === 'Display variant', 'public detail includes display names');
+  assert((await listProducts(db, { page: 1, pageSize: 100, keyword: 'Display product' })).items.some(item => item.id === stored.id && item.name === 'Display product'), 'public list displays and searches custom product name');
+  const adminNamed = await (await request('/?search=Display%20product&status=active', { headers })).json() as { products: Array<{ id: string }>; total: number };
+  assert(adminNamed.total === 1 && adminNamed.products[0]?.id === stored.id, 'admin searches custom name with filters');
+  assert((await request(`/${stored.id}`, write('PUT', { ...product, customName: 'Áo 東京 100%_\\' }))).status === 200, 'save Unicode and punctuation');
+  for (const keyword of ['ao 東京', '100%_\\']) {
+    assert((await listProducts(db, { page: 1, pageSize: 100, keyword })).items.some(item => item.id === stored.id), 'public normalized search preserves Unicode and punctuation');
+    const result = await (await request(`/?search=${encodeURIComponent(keyword)}`, { headers })).json() as typeof adminNamed;
+    assert(result.products.some(item => item.id === stored.id), 'admin normalized search preserves Unicode and punctuation');
+  }
+  assert((await request(`/${stored.id}`, write('PUT', { ...product, customName: 'Display product' }))).status === 200, 'restore custom name');
+  await db.prepare('UPDATE products SET custom_name_search = NULL WHERE id = ?').bind(stored.id).run();
+  const query = async (sql: string, params: unknown[]) => (await db.prepare(sql).bind(...params).all<Record<string, unknown>>()).results;
+  assert(await backfill(query) >= 1, 'backfill processes legacy names');
+  assert(await backfill(query) === 0, 'backfill is resumable');
+  assert((await listProducts(db, { page: 1, pageSize: 100, keyword: 'display product' })).items.some(item => item.id === stored.id), 'backfilled name is searchable');
+  for (const search of [product.name, product.sku]) {
+    const result = await (await request(`/?search=${encodeURIComponent(search)}`, { headers })).json() as typeof adminNamed;
+    assert(result.products.some(item => item.id === stored.id), 'admin retains original name and SKU search');
+  }
+  // Act: old clients omit the product override and invalid variant requests are rejected.
+  assert((await request(`/${stored.id}`, write('PUT', product))).status === 200, 'omitted product custom name accepted');
+  for (const input of [{}, { customName: 1 }, { customName: 'x'.repeat(201) }]) {
+    assert((await request(customNameVariantPath, write('PUT', input))).status === 400, 'invalid variant custom name rejected');
+  }
+  assert((await request(`/${stored.id}`, write('PUT', { ...product, customName: 1 }))).status === 400, 'invalid product custom name rejected');
+  assert((await request(`/${stored.id}/variants/missing/custom-name`, write('PUT', { customName: 'Other' }))).status === 404, 'missing variant rejected');
+  // Assert: omitted and rejected writes cannot erase saved names.
+  const preservedNames = await getProductBySlug(db, product.slug);
+  assert(preservedNames?.name === 'Display product' && preservedNames.variants[0]?.customName === 'Display variant', 'omitted and invalid writes preserve overrides');
+  // Act: clear using whitespace and explicit null.
+  assert((await request(`/${stored.id}`, write('PUT', { ...product, customName: '  ' }))).status === 200, 'blank product custom name clears');
+  assert((await request(customNameVariantPath, write('PUT', { customName: null }))).status === 200, 'null variant custom name clears');
+  // Assert: originals remain available to storefront fallback.
+  const cleared = await getProductBySlug(db, product.slug);
+  assert(cleared?.name === product.name && cleared.variants[0]?.name === 'Original variant' && cleared.variants[0]?.customName === null, 'cleared names fall back to originals');
+  assert((await listProducts(db, { page: 1, pageSize: 100, keyword: product.sku })).items.some(item => item.id === stored.id && item.name === product.name), 'public list falls back after clearing');
+  const clearedSearch = await (await request('/?search=Display%20product', { headers })).json() as typeof adminNamed;
+  assert(!clearedSearch.products.some(item => item.id === stored.id), 'cleared custom name no longer matches admin search');
+  assert(!(await listProducts(db, { page: 1, pageSize: 100, keyword: 'Display product' })).items.some(item => item.id === stored.id), 'cleared custom name no longer matches public search');
+  await db.prepare("DELETE FROM product_variants WHERE id = 'custom-name-test-variant'").run();
   const visibilityPath = `/${stored.id}/visibility`;
   assert((await request(visibilityPath, { method: 'PUT' })).status === 401, 'visibility write requires authentication');
   const unreadVisibility = new Request(`https://api.example.test${visibilityPath}`, write('PUT', { isHidden: true }, { 'X-CSRF-Token': '' }));
@@ -249,15 +304,155 @@ export async function checkAdminProducts(db: D1Database, token: string, csrf: st
   const variantPath = `/${stored.id}/variants/image-test-variant/images`;
   assert((await request(imagesPath)).status === 401, 'image listing requires authentication');
   assert((await request(imagesPath, write('POST', { url: 'https://evil.test/image.jpg' }))).status === 400, 'untrusted upload URL rejected');
+  const managedUrl = 'https://images.example.test/12345678-1234-4123-8123-123456789abc.jpg';
+  assert((await request(imagesPath, write('POST', { url: managedUrl }))).status === 409, 'unregistered URL cannot be attached');
+  await db.prepare("INSERT INTO managed_uploads (bucket_id, object_key, source_url, state, created_at) VALUES (?, ?, ?, 'reserved', ?)")
+    .bind(bindings.IMAGE_BUCKET_ID, '12345678-1234-4123-8123-123456789abc.jpg', managedUrl, nowText).run();
+  assert((await request(imagesPath, write('POST', { url: managedUrl }))).status === 409, 'unfinished upload cannot be attached');
+  await db.prepare("UPDATE managed_uploads SET state = 'ready' WHERE source_url = ?").bind(managedUrl).run();
   const attachment = await request(imagesPath, write('POST', { url: 'https://images.example.test/12345678-1234-4123-8123-123456789abc.jpg' }));
   assert(attachment.status === 201, 'uploaded image attachment succeeds');
   const attached = await attachment.json() as { id: string };
+  assert((await db.prepare('SELECT owner_product_id FROM managed_uploads WHERE source_url = ?').bind(managedUrl).first<{ owner_product_id: string }>())?.owner_product_id === stored.id, 'attachment claims permanent owner');
+  await db.prepare("INSERT INTO products (id, slug, name, created_at, updated_at) VALUES ('upload-other-product', 'upload-other-product', 'Other', ?, ?)").bind(nowText, nowText).run();
+  assert((await request('/upload-other-product/images', write('POST', { url: managedUrl }))).status === 409, 'other product cannot claim upload');
   const untrustedImage = await (await request('/?search=MANUAL-1', { headers })).json() as { products: Array<{ imageUrl: string | null }> };
   assert(untrustedImage.products[0]?.imageUrl === null, 'untrusted primary image is not exposed');
   await db.prepare('UPDATE product_images SET position = -1 WHERE id = ?').bind(attached.id).run();
   const trustedImage = await (await request('/?search=MANUAL-1', { headers })).json() as { products: Array<{ imageUrl: string | null }> };
   assert(trustedImage.products[0]?.imageUrl === 'https://images.example.test/12345678-1234-4123-8123-123456789abc.jpg', 'trusted primary image is exposed');
   assert((await request(`${imagesPath}/${attached.id}`, { method: 'DELETE', headers })).status === 200, 'attached image can be detached');
+  assert((await request('/upload-other-product/images', write('POST', { url: managedUrl }))).status === 409, 'removal does not transfer ownership');
+  const reattached = await request(imagesPath, write('POST', { url: managedUrl }));
+  assert(reattached.status === 201, 'original owner can reattach');
+  const reattachedId = (await reattached.json() as { id: string }).id;
+  await db.prepare("INSERT INTO image_cleanup_operations (id, product_id, image_id, created_at) VALUES ('cleanup-test', ?, ?, ?)").bind(stored.id, reattachedId, nowText).run();
+  const intent = () => db.prepare("INSERT INTO image_cleanup_intents (operation_id, bucket_id, object_key, state) VALUES ('cleanup-test', ?, ?, 'pending')")
+    .bind(bindings.IMAGE_BUCKET_ID, '12345678-1234-4123-8123-123456789abc.jpg').run();
+  let rejected = false;
+  try { await intent(); } catch { rejected = true; }
+  assert(rejected, 'cleanup intent cannot fence a referenced object');
+  await db.prepare("UPDATE product_images SET source_url = 'https://cdn2-retail-images.kiotviet.vn/one' WHERE id = 'image-test-one'").run();
+  await db.prepare("UPDATE product_images SET source_url = 'https://cdn2-retail-images.kiotviet.vn/two' WHERE id = 'image-test-two'").run();
+  const alias = `${managedUrl}?alias=1`;
+  await db.prepare('INSERT INTO product_images (id, product_id, source_url, position, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)')
+    .bind('alias-before-intent', stored.id, alias, nowText, nowText).run();
+  rejected = false;
+  try { await intent(); } catch { rejected = true; }
+  assert(rejected, 'a fabricated intent is rejected even when an alias exists');
+  await db.prepare("DELETE FROM product_images WHERE id = 'alias-before-intent'").run();
+  const lostKey = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.jpg';
+  const lostUrl = `https://images.example.test/${lostKey}`;
+  await db.prepare("INSERT INTO managed_uploads (bucket_id, object_key, source_url, state, created_at) VALUES (?, ?, ?, 'reserved', ?)").bind(bindings.IMAGE_BUCKET_ID, lostKey, lostUrl, nowText).run();
+  await db.prepare("UPDATE managed_uploads SET state = 'ready' WHERE source_url = ?").bind(lostUrl).run();
+  await db.prepare("INSERT INTO product_images (id, product_id, source_url, r2_key, position, created_at, updated_at) VALUES ('unrecorded-removal', ?, ?, ?, 0, ?, ?)").bind(stored.id, lostUrl, lostKey, nowText, nowText).run();
+  await db.prepare("DELETE FROM product_images WHERE id = 'unrecorded-removal'").run();
+  await db.prepare("INSERT INTO image_cleanup_operations (id, product_id, image_id, created_at) VALUES ('fabricated-intent', ?, 'unrecorded-removal', ?)").bind(stored.id, nowText).run();
+  rejected = false;
+  try {
+    await db.prepare("INSERT INTO image_cleanup_intents (operation_id, bucket_id, object_key, state) VALUES ('fabricated-intent', ?, ?, 'pending')").bind(bindings.IMAGE_BUCKET_ID, lostKey).run();
+  } catch { rejected = true; }
+  assert(rejected, 'separate deletion cannot authorize a later fabricated intent');
+  rejected = false;
+  try {
+    await db.batch([
+      db.prepare("INSERT INTO image_cleanup_operations (id, product_id, image_id, created_at) VALUES ('missing-proof', ?, 'missing-image', ?)").bind(stored.id, nowText),
+      db.prepare("INSERT INTO gallery_removal_requests (operation_id, bucket_id) VALUES ('missing-proof', ?)").bind(bindings.IMAGE_BUCKET_ID),
+      db.prepare("DELETE FROM product_images WHERE id = 'missing-image'"),
+    ]);
+  } catch { rejected = true; }
+  assert(rejected && !await db.prepare("SELECT id FROM image_cleanup_operations WHERE id = 'missing-proof'").first(), 'missing target rolls back without proof');
+  await db.prepare("INSERT INTO xlsx_product_images (product_id, source_url, image_id, position, created_by_xlsx) VALUES (?, 'https://cdn2-retail-images.kiotviet.vn/one', 'image-test-one', 0, 0)").bind(stored.id).run();
+  rejected = false;
+  try {
+    await db.batch([
+      db.prepare("INSERT INTO image_cleanup_operations (id, product_id, image_id, created_at) VALUES ('xlsx-proof', ?, 'image-test-one', ?)").bind(stored.id, nowText),
+      db.prepare("INSERT INTO gallery_removal_requests (operation_id, bucket_id) VALUES ('xlsx-proof', ?)").bind(bindings.IMAGE_BUCKET_ID),
+      db.prepare("DELETE FROM product_images WHERE id = 'image-test-one'"),
+    ]);
+  } catch { rejected = true; }
+  assert(rejected && !!await db.prepare("SELECT id FROM product_images WHERE id = 'image-test-one'").first(), 'XLSX ownership aborts gallery removal');
+  await db.prepare("DELETE FROM xlsx_product_images WHERE image_id = 'image-test-one'").run();
+  const ambiguousKey = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.jpg';
+  const ambiguousUrl = `https://images.example.test/${ambiguousKey}`;
+  await db.prepare("INSERT INTO managed_uploads (bucket_id, object_key, source_url, state, created_at) VALUES (?, ?, ?, 'reserved', ?)").bind(bindings.IMAGE_BUCKET_ID, ambiguousKey, ambiguousUrl, nowText).run();
+  await db.prepare("UPDATE managed_uploads SET state = 'ready' WHERE source_url = ?").bind(ambiguousUrl).run();
+  await db.prepare("INSERT INTO product_images (id, product_id, source_url, r2_key, position, created_at, updated_at) VALUES ('ambiguous-target', ?, ?, ?, 0, ?, ?)").bind(stored.id, ambiguousUrl, ambiguousKey, nowText, nowText).run();
+  await db.prepare("INSERT INTO product_images (id, product_id, source_url, position, created_at, updated_at) VALUES ('ambiguous-alias', ?, ?, 0, ?, ?)").bind(stored.id, `${ambiguousUrl}?alias=1`, nowText, nowText).run();
+  await db.batch([
+    db.prepare("INSERT INTO image_cleanup_operations (id, product_id, image_id, created_at) VALUES ('ambiguous-proof', ?, 'ambiguous-target', ?)").bind(stored.id, nowText),
+    db.prepare("INSERT INTO gallery_removal_requests (operation_id, bucket_id) VALUES ('ambiguous-proof', ?)").bind(bindings.IMAGE_BUCKET_ID),
+    db.prepare("DELETE FROM product_images WHERE id = 'ambiguous-target'"),
+  ]);
+  assert(!!await db.prepare("SELECT operation_id FROM gallery_removal_proofs WHERE operation_id = 'ambiguous-proof' AND open = 0").first(), 'ambiguous removal is recorded');
+  assert(!await db.prepare("SELECT operation_id FROM image_cleanup_intents WHERE operation_id = 'ambiguous-proof'").first(), 'ambiguous object is retained without an intent');
+  await db.prepare("DELETE FROM product_images WHERE id = 'ambiguous-alias'").run();
+  rejected = false;
+  try {
+    await db.prepare("INSERT INTO image_cleanup_intents (operation_id, bucket_id, object_key, state) VALUES ('ambiguous-proof', ?, ?, 'pending')").bind(bindings.IMAGE_BUCKET_ID, ambiguousKey).run();
+  } catch { rejected = true; }
+  assert(rejected, 'a retained proof cannot authorize a later fabricated intent');
+  const raceKey = '87654321-4321-4321-8321-cba987654321.jpg';
+  const raceUrl = `https://images.example.test/${raceKey}`;
+  await db.prepare("INSERT INTO managed_uploads (bucket_id, object_key, source_url, state, created_at) VALUES (?, ?, ?, 'reserved', ?)")
+    .bind(bindings.IMAGE_BUCKET_ID, raceKey, raceUrl, nowText).run();
+  await db.prepare("UPDATE managed_uploads SET state = 'ready' WHERE source_url = ?").bind(raceUrl).run();
+  await db.prepare("INSERT INTO product_images (id, product_id, source_url, r2_key, position, created_at, updated_at) VALUES ('race-target', ?, ?, ?, 0, ?, ?)").bind(stored.id, raceUrl, raceKey, nowText, nowText).run();
+  const race = await Promise.allSettled([
+    db.batch([
+      db.prepare("INSERT INTO image_cleanup_operations (id, product_id, image_id, created_at) VALUES ('cleanup-race', ?, 'race-target', ?)").bind(stored.id, nowText),
+      db.prepare("INSERT INTO gallery_removal_requests (operation_id, bucket_id) VALUES ('cleanup-race', ?)").bind(bindings.IMAGE_BUCKET_ID),
+      db.prepare("DELETE FROM product_images WHERE id = 'race-target' AND product_id = ?").bind(stored.id),
+    ]),
+    db.prepare("INSERT INTO product_images (id, product_id, source_url, position, created_at, updated_at) VALUES ('race-alias', ?, ?, 0, ?, ?)").bind(stored.id, `${raceUrl}?alias=1`, nowText, nowText).run(),
+  ]);
+  assert(race[0].status === 'fulfilled', 'gallery removal completes during alias race');
+  const raceIntent = await db.prepare("SELECT operation_id FROM image_cleanup_intents WHERE operation_id = 'cleanup-race'").first();
+  const raceAlias = await db.prepare("SELECT id FROM product_images WHERE id = 'race-alias'").first();
+  assert(!(raceIntent && raceAlias), 'racing alias and cleanup intent cannot both commit');
+  await db.prepare("DELETE FROM product_images WHERE id = 'race-alias'").run();
+  await db.batch([
+    db.prepare("INSERT INTO gallery_removal_requests (operation_id, bucket_id) VALUES ('cleanup-test', ?)").bind(bindings.IMAGE_BUCKET_ID),
+    db.prepare('DELETE FROM product_images WHERE id = ? AND product_id = ?').bind(reattachedId, stored.id),
+  ]);
+  assert(!!await db.prepare("SELECT operation_id FROM gallery_removal_proofs WHERE operation_id = 'cleanup-test'").first(), 'actual deletion captures proof');
+  assert((await db.prepare('SELECT state FROM managed_uploads WHERE source_url = ?').bind(managedUrl).first<{ state: string }>())?.state === 'retired', 'intent atomically retires key');
+  assert((await request(imagesPath, write('POST', { url: managedUrl }))).status === 409, 'retired upload cannot be attached');
+  rejected = false;
+  try { await db.prepare("UPDATE managed_uploads SET state = 'ready' WHERE source_url = ?").bind(managedUrl).run(); } catch { rejected = true; }
+  assert(rejected, 'retired key cannot be revived');
+  rejected = false;
+  try { await db.prepare("DELETE FROM image_cleanup_intents WHERE operation_id = 'cleanup-test'").run(); } catch { rejected = true; }
+  assert(rejected, 'cleanup intent cannot be discarded');
+  rejected = false;
+  try {
+    await db.prepare('INSERT INTO xlsx_product_images (product_id, source_url, image_id, position, created_by_xlsx) VALUES (?, ?, ?, 0, 0)')
+      .bind(stored.id, managedUrl, 'image-test-one').run();
+  } catch { rejected = true; }
+  assert(rejected, 'XLSX cannot acquire a retired exact URL');
+  for (const value of [alias, managedUrl.replace('12345678', '%31%32%33%34%35%36%37%38'), 'https://other.example.test/image.jpg']) {
+    rejected = false;
+    try {
+      await db.prepare('INSERT INTO product_images (id, product_id, source_url, position, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)')
+        .bind(crypto.randomUUID(), stored.id, value, nowText, nowText).run();
+    } catch { rejected = true; }
+    assert(rejected, 'uncertain gallery aliases cannot be inserted after retirement');
+  }
+  rejected = false;
+  try {
+    await db.prepare("UPDATE product_images SET source_url = ? WHERE id = 'image-test-one'").bind(alias).run();
+  } catch { rejected = true; }
+  assert(rejected, 'updates cannot introduce an uncertain alias');
+  rejected = false;
+  try {
+    await db.batch([
+      db.prepare("UPDATE products SET name = 'should roll back' WHERE id = ?").bind(stored.id),
+      db.prepare('INSERT INTO xlsx_product_images (product_id, source_url, image_id, position, created_by_xlsx) VALUES (?, ?, ?, 0, 0)')
+        .bind(stored.id, alias, 'image-test-one'),
+    ]);
+  } catch { rejected = true; }
+  assert(rejected, 'XLSX aliases abort their batch');
+  assert((await db.prepare('SELECT name FROM products WHERE id = ?').bind(stored.id).first<{ name: string }>())?.name !== 'should roll back', 'failed XLSX batch rolls back');
   assert((await request(imagesPath, write('PUT', { imageIds: ['image-test-two', 'image-test-one'] }, { 'X-CSRF-Token': '' }))).status === 403, 'image ordering requires CSRF');
   assert((await request(imagesPath, write('PUT', { imageIds: ['image-test-two', 'image-test-one'] }))).status === 200, 'image reorder succeeds');
   const ordered = await (await request(imagesPath, { headers })).json() as { images: Array<{ id: string }> };
@@ -276,7 +471,7 @@ export async function checkAdminProducts(db: D1Database, token: string, csrf: st
   const variantImages = await (await request(variantPath, { headers })).json() as { images: Array<{ id: string }> };
   assert(variantImages.images.map(item => item.id).join(',') === 'image-test-two,image-test-one', 'invalid assignment preserves variant order');
   await db.prepare('INSERT INTO xlsx_product_images (product_id, source_url, image_id, position, created_by_xlsx) VALUES (?, ?, ?, ?, ?)')
-    .bind(stored.id, 'https://example.test/one', 'image-test-one', 0, 1).run();
+    .bind(stored.id, 'https://cdn2-retail-images.kiotviet.vn/one', 'image-test-one', 0, 1).run();
   assert((await request(`${imagesPath}/image-test-one`, { method: 'DELETE', headers })).status === 409, 'XLSX image cannot be deleted');
   assert((await request(`${imagesPath}/image-test-two`, { method: 'DELETE', headers })).status === 200, 'editorial image can be deleted');
   assert((await request(`/${stored.id}/variants/missing/images`, { headers })).status === 404, 'variant ownership is required');
@@ -289,6 +484,7 @@ export async function checkAdminProducts(db: D1Database, token: string, csrf: st
   assert((await request(`/${stored.id}`, { method: 'DELETE', headers })).status === 409, 'running import must block manual writes');
   await db.prepare("UPDATE sync_runs SET status = 'completed' WHERE id = 'busy-test'").run();
   assert((await request(`/${stored.id}`, { method: 'DELETE', headers })).status === 200, 'delete must succeed');
+  assert(!!await db.prepare("SELECT operation_id FROM image_cleanup_intents WHERE operation_id = 'cleanup-test'").first(), 'cleanup intent survives product deletion');
   assert((await request(`/${stored.id}`, { method: 'DELETE', headers })).status === 404, 'missing delete must return 404');
   const running = await db.prepare("SELECT COUNT(*) AS count FROM sync_runs WHERE provider = 'xlsx:kiotviet' AND status = 'running'").first<{ count: number }>();
   assert(running?.count === 0, 'manual writes must release catalog lock');

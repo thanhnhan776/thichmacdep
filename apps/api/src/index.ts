@@ -14,6 +14,8 @@ export type Bindings = {
   ADMIN_ALLOW_INSECURE_LOCALHOST?: string;
   IMAGE_PUBLIC_BASE_URL?: string;
   IMAGE_ALLOW_LOCAL?: string;
+  IMAGE_BUCKET_ID?: string;
+  IMAGE_CLEANUP_ENABLED?: string;
 };
 
 const app = new Hono<{ Bindings: Bindings }>();

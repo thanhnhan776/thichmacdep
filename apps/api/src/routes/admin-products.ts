@@ -1,12 +1,16 @@
 import { Hono } from 'hono';
 import { adminConfig, requireAdmin, type AdminAuthBindings, type TestOptions } from './admin-auth';
 import { verifyCsrf } from '../services/admin-auth';
-import { imageBaseUrl, publicImageUrl } from '../services/image-url';
+import { publicImageUrl } from '../services/image-url';
+import { managedImageKey } from '../services/managed-image-key';
+import { existingGalleryRemoval, removeGalleryImage } from '../services/gallery-removal';
+import { existingProductRemoval, removeProduct } from '../services/product-removal';
+import { normalizeCustomName } from '../../../shared/search-normalization.ts';
 import type { Bindings } from '../index';
 
-type AdminEnv = { Bindings: AdminAuthBindings & Partial<Pick<Bindings, 'IMAGES' | 'IMAGE_PUBLIC_BASE_URL' | 'IMAGE_ALLOW_LOCAL'>>; Variables: { admin: { id: string; email: string }; adminToken: string } };
+type AdminEnv = { Bindings: AdminAuthBindings & Partial<Pick<Bindings, 'IMAGES' | 'IMAGE_PUBLIC_BASE_URL' | 'IMAGE_ALLOW_LOCAL' | 'IMAGE_BUCKET_ID' | 'IMAGE_CLEANUP_ENABLED'>>; Variables: { admin: { id: string; email: string }; adminToken: string } };
 type ProductInput = {
-  sku: string | null; slug: string; name: string; description: string | null;
+  sku: string | null; slug: string; name: string; customName?: string | null; description: string | null;
   brandName: string | null; priceMinor: number | null; currency: string;
   isActive: boolean; isTrending: boolean; trendingSortOrder: number;
 };
@@ -17,12 +21,13 @@ function productInput(value: unknown, partialTrending = false): ProductInput | n
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const v = value as Record<string, unknown>;
   const fields = ['sku', 'slug', 'name', 'description', 'brandName', 'priceMinor', 'currency', 'isActive', 'isTrending', 'trendingSortOrder'];
-  if (Object.keys(v).some(key => !fields.includes(key)) || fields.some(key =>
+  if (Object.keys(v).some(key => !fields.includes(key) && key !== 'customName') || fields.some(key =>
     !Object.hasOwn(v, key) && !(partialTrending && (key === 'isTrending' || key === 'trendingSortOrder')))) return null;
   const nullableText = (item: unknown, max: number) => item === null || (typeof item === 'string' && item.length <= max);
   if (typeof v.slug !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(v.slug) || v.slug.length > 200 ||
       typeof v.name !== 'string' || !v.name.trim() || v.name.length > 200 ||
       !nullableText(v.sku, 200) || !nullableText(v.brandName, 200) || !nullableText(v.description, 20000) ||
+      (Object.hasOwn(v, 'customName') && !nullableText(v.customName, 200)) ||
       !(v.priceMinor === null || (Number.isSafeInteger(v.priceMinor) && (v.priceMinor as number) >= 0)) ||
       typeof v.currency !== 'string' || !/^[A-Z]{3}$/.test(v.currency) ||
       typeof v.isActive !== 'boolean' ||
@@ -113,8 +118,9 @@ export function createAdminProductRoutes(options: TestOptions = {}) {
     const args: (string | number)[] = [];
     if (search) {
       const pattern = `%${search.replace(/[\\%_]/g, '\\$&')}%`;
-      conditions.push("(products.name LIKE ? ESCAPE '\\' OR products.sku LIKE ? ESCAPE '\\')");
-      args.push(pattern, pattern);
+      const normalized = `%${normalizeCustomName(search).replace(/[\\%_]/g, '\\$&')}%`;
+      conditions.push("(products.name LIKE ? ESCAPE '\\' OR products.custom_name LIKE ? ESCAPE '\\' OR products.sku LIKE ? ESCAPE '\\' OR products.custom_name_search LIKE ? ESCAPE '\\')");
+      args.push(pattern, pattern, pattern, normalized);
     }
     if (status) { conditions.push('products.is_active = ?'); args.push(Number(status === 'active')); }
     if (trending) { conditions.push('products.is_trending = ?'); args.push(Number(trending === 'true')); }
@@ -124,7 +130,7 @@ export function createAdminProductRoutes(options: TestOptions = {}) {
     }
     const where = conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '';
     const count = await c.env.DB.prepare(`SELECT COUNT(*) AS total FROM products${where}`).bind(...args).first<{ total: number }>();
-    const results = await c.env.DB.prepare(`SELECT id, sku, slug, name, description, brand_name AS brandName,
+    const results = await c.env.DB.prepare(`SELECT id, sku, slug, name, custom_name AS customName, description, brand_name AS brandName,
       price_minor AS priceMinor, currency, is_active AS isActive, is_trending AS isTrending,
       trending_sort_order AS trendingSortOrder,
       (EXISTS (SELECT 1 FROM external_product_mappings m WHERE m.product_id = products.id AND m.provider = 'xlsx:kiotviet')
@@ -211,7 +217,7 @@ export function createAdminProductRoutes(options: TestOptions = {}) {
     }
   });
   app.get('/:id', async c => {
-    const product = await c.env.DB.prepare(`SELECT id, sku, slug, name, description, brand_name AS brandName,
+    const product = await c.env.DB.prepare(`SELECT id, sku, slug, name, custom_name AS customName, description, brand_name AS brandName,
       price_minor AS priceMinor, currency, is_active AS isActive, is_trending AS isTrending,
       trending_sort_order AS trendingSortOrder,
       COALESCE((SELECT w.is_hidden FROM website_product_settings w WHERE w.product_id = products.id), 0) AS isHidden,
@@ -258,8 +264,37 @@ export function createAdminProductRoutes(options: TestOptions = {}) {
     if (!await c.env.DB.prepare('SELECT id FROM products WHERE id = ?').bind(id).first()) {
       return c.json({ error: { code: 'NOT_FOUND', message: 'Product not found' } }, 404);
     }
-    const results = await c.env.DB.prepare('SELECT id, name, sku, description FROM product_variants WHERE product_id = ? ORDER BY name, id').bind(id).all();
+    const results = await c.env.DB.prepare('SELECT id, name, custom_name AS customName, sku, description FROM product_variants WHERE product_id = ? ORDER BY name, id').bind(id).all();
     return c.json({ variants: results.results });
+  });
+  app.put('/:id/variants/:variantId/custom-name', async c => {
+    if (!await verifyCsrf(c.req.raw, adminConfig(c.env).origin, c.get('adminToken'))) {
+      return c.json({ error: { code: 'FORBIDDEN', message: 'Request denied' } }, 403);
+    }
+    const body = await readJson(c.req.raw);
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        Object.keys(body).length !== 1 || !Object.hasOwn(body, 'customName')) return c.json(invalid, 400);
+    const value = (body as Record<string, unknown>).customName;
+    if (!(value === null || (typeof value === 'string' && value.length <= 200))) return c.json(invalid, 400);
+    const db = c.env.DB;
+    const runId = crypto.randomUUID();
+    try {
+      await db.prepare("INSERT INTO sync_runs (id, provider, trigger_type, started_at, status) VALUES (?, 'xlsx:kiotviet', 'admin', ?, 'running')")
+        .bind(runId, new Date().toISOString()).run();
+    } catch { return c.json(conflict, 409); }
+    let succeeded = false;
+    try {
+      const result = await db.prepare('UPDATE product_variants SET custom_name = ? WHERE id = ? AND product_id = ?')
+        .bind(typeof value === 'string' ? value.trim() || null : null, c.req.param('variantId'), c.req.param('id')).run();
+      if (!result.meta.changes) return c.json({ error: { code: 'NOT_FOUND', message: 'Not found' } }, 404);
+      succeeded = true;
+      return c.json({ ok: true });
+    } catch {
+      return c.json(conflict, 409);
+    } finally {
+      await db.prepare("UPDATE sync_runs SET status = ?, completed_at = ?, failed_count = ?, error_summary = ? WHERE id = ? AND status = 'running'")
+        .bind(succeeded ? 'completed' : 'failed', new Date().toISOString(), succeeded ? 0 : 1, succeeded ? null : 'Admin catalog write failed', runId).run();
+    }
   });
   app.put('/:id/variants/:variantId/description', async c => {
     if (!await verifyCsrf(c.req.raw, adminConfig(c.env).origin, c.get('adminToken'))) {
@@ -302,6 +337,12 @@ export function createAdminProductRoutes(options: TestOptions = {}) {
     }
     if ((variantId && !['GET', 'POST', 'PUT'].includes(method)) ||
         (imageId && method !== 'DELETE') || (!variantId && !imageId && !['GET', 'POST', 'PUT'].includes(method))) return c.json(invalid, 400);
+    if (method === 'DELETE' && imageId) {
+      const result = c.env.IMAGE_CLEANUP_ENABLED === 'true'
+        ? await removeGalleryImage(c.env, productId, imageId)
+        : await existingGalleryRemoval(c.env, productId, imageId);
+      if (result) return c.json(result.body, result.status);
+    }
     const body = method === 'POST' || method === 'PUT' ? await readJson(c.req.raw) : null;
     const ids = method === 'PUT' ? imageIds(body, !!variantId) : null;
     if (method === 'PUT' && !ids) return c.json(invalid, 400);
@@ -309,6 +350,7 @@ export function createAdminProductRoutes(options: TestOptions = {}) {
         typeof (body as Record<string, unknown>).version !== 'string' ||
         !/^[a-f0-9]{64}$/.test((body as { version: string }).version))) return c.json(invalid, 400);
     let url: string | undefined;
+    let objectKey: string | null = null;
     if (method === 'POST' && variantId) {
       if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 2 ||
           typeof (body as Record<string, unknown>).imageId !== 'string' ||
@@ -318,12 +360,8 @@ export function createAdminProductRoutes(options: TestOptions = {}) {
       if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 ||
           typeof (body as Record<string, unknown>).url !== 'string') return c.json(invalid, 400);
       url = (body as { url: string }).url;
-      const base = imageBaseUrl(c.env.IMAGE_PUBLIC_BASE_URL, c.env.IMAGE_ALLOW_LOCAL === 'true');
-      if (!base || !c.env.IMAGES) return c.json(invalid, 400);
-      const key = url.startsWith(base.href) ? url.slice(base.href.length) : '';
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:jpg|png|webp|gif)$/.test(key)) return c.json(invalid, 400);
-      const local = c.env.IMAGE_ALLOW_LOCAL === 'true' && base.protocol === 'http:' && base.pathname === '/api/images/';
-      if (!await c.env.IMAGES.head(local ? key : `${base.pathname.slice(1)}${key}`)) return c.json(invalid, 400);
+      objectKey = managedImageKey(url, c.env.IMAGE_PUBLIC_BASE_URL, c.env.IMAGE_ALLOW_LOCAL === 'true');
+      if (!objectKey || !c.env.IMAGES || !c.env.IMAGE_BUCKET_ID) return c.json(invalid, 400);
     }
     const runId = crypto.randomUUID();
     if (method !== 'GET') {
@@ -352,7 +390,13 @@ export function createAdminProductRoutes(options: TestOptions = {}) {
         }
         const id = crypto.randomUUID();
         const now = new Date().toISOString();
-        await db.prepare('INSERT INTO product_images (id, product_id, source_url, position, created_at, updated_at) SELECT ?, ?, ?, COALESCE(MAX(position) + 1, 0), ?, ? FROM product_images WHERE product_id = ?').bind(id, productId, url, now, now, productId).run();
+        if (!await c.env.IMAGES!.head(objectKey!)) return c.json(invalid, 400);
+        const inserted = await db.prepare(`INSERT INTO product_images (id, product_id, source_url, r2_key, position, created_at, updated_at)
+          SELECT ?, ?, ?, ?, (SELECT COALESCE(MAX(position) + 1, 0) FROM product_images WHERE product_id = ?), ?, ?
+          WHERE EXISTS (SELECT 1 FROM managed_uploads WHERE bucket_id = ? AND object_key = ? AND source_url = ?
+            AND state = 'ready' AND (owner_product_id IS NULL OR owner_product_id = ?))`)
+          .bind(id, productId, url, objectKey, productId, now, now, c.env.IMAGE_BUCKET_ID, objectKey, url, productId).run();
+        if (!inserted.meta.changes) return c.json(conflict, 409);
         succeeded = true;
         return c.json({ id }, 201);
       }
@@ -390,6 +434,12 @@ export function createAdminProductRoutes(options: TestOptions = {}) {
     const id = c.req.param('id');
     const method = c.req.method;
     if ((method === 'POST' && id) || (method !== 'POST' && !id)) return c.json(invalid, 400);
+    if (method === 'DELETE') {
+      const result = c.env.IMAGE_CLEANUP_ENABLED === 'true'
+        ? await removeProduct(c.env, id)
+        : await existingProductRemoval(c.env, id);
+      if (result) return c.json(result.body, result.status);
+    }
     const product = method === 'DELETE' ? null : productInput(await readJson(c.req.raw), method === 'PUT');
     if (method !== 'DELETE' && !product) return c.json(invalid, 400);
     const runId = crypto.randomUUID();
@@ -420,10 +470,12 @@ export function createAdminProductRoutes(options: TestOptions = {}) {
           }
         }
         const values = [p.sku, p.slug, p.name, p.description, p.brandName, p.priceMinor, p.currency, Number(p.isActive), Number(p.isTrending), p.trendingSortOrder];
+        const customName = p.customName?.trim() || null;
+        const customNameSearch = customName === null ? null : normalizeCustomName(customName);
         result = method === 'POST'
-          ? await c.env.DB.prepare('INSERT INTO products (id, sku, slug, name, description, brand_name, price_minor, currency, is_active, is_trending, trending_sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(crypto.randomUUID(), ...values, now, now).run()
-          : await c.env.DB.prepare('UPDATE products SET sku = ?, slug = ?, name = ?, description = ?, brand_name = ?, price_minor = ?, currency = ?, is_active = ?, is_trending = COALESCE(?, is_trending), trending_sort_order = COALESCE(?, trending_sort_order), updated_at = ? WHERE id = ?')
-            .bind(...values.slice(0, 8), p.isTrending === undefined ? null : Number(p.isTrending), p.trendingSortOrder ?? null, now, id).run();
+          ? await c.env.DB.prepare('INSERT INTO products (id, sku, slug, name, description, brand_name, price_minor, currency, is_active, is_trending, trending_sort_order, custom_name, custom_name_search, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(crypto.randomUUID(), ...values, customName, customNameSearch, now, now).run()
+          : await c.env.DB.prepare('UPDATE products SET sku = ?, slug = ?, name = ?, description = ?, brand_name = ?, price_minor = ?, currency = ?, is_active = ?, is_trending = COALESCE(?, is_trending), trending_sort_order = COALESCE(?, trending_sort_order), custom_name = CASE WHEN ? THEN ? ELSE custom_name END, custom_name_search = CASE WHEN ? THEN ? ELSE custom_name_search END, updated_at = ? WHERE id = ?')
+            .bind(...values.slice(0, 8), p.isTrending === undefined ? null : Number(p.isTrending), p.trendingSortOrder ?? null, Number(Object.hasOwn(p, 'customName')), customName, Number(Object.hasOwn(p, 'customName')), customNameSearch, now, id).run();
       }
       if (!result.meta.changes) return c.json({ error: { code: 'NOT_FOUND', message: 'Product not found' } }, 404);
       succeeded = true;

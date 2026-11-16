@@ -1,8 +1,9 @@
 import { HttpErrorResponse } from '@angular/common/http';
-import { ChangeDetectionStrategy, Component, EventEmitter, inject, Input, OnInit, Output, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, EventEmitter, inject, Input, OnDestroy, OnInit, Output, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { AdminApi, type AdminImage, type AdminProduct, type AdminProductFilters, type AdminProductInput, type AdminTrendingProduct, type AdminVariant } from './admin-api';
 import type { Category } from './catalog-api';
+import { DELETION_RECOVERY_KEY, DELETION_RECOVERY_PREFIX, loadRecovery, putRecovery, recoveryTarget, removeRecovery, validRecovery, type DeletionRecovery } from './deletion-recovery';
 
 const emptyProduct = (): AdminProductInput => ({
   sku: null, slug: '', name: '', description: null, brandName: null, priceMinor: null,
@@ -16,7 +17,7 @@ const emptyProduct = (): AdminProductInput => ({
   styleUrl: './admin-products.css',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
-export class AdminProducts implements OnInit {
+export class AdminProducts implements OnInit, OnDestroy {
   @Input({ required: true }) csrfToken = '';
   @Input() mode: 'list' | 'editor' = 'list';
   @Input() productId: string | null = null;
@@ -38,6 +39,7 @@ export class AdminProducts implements OnInit {
   readonly editingId = signal<string | null>(null);
   readonly xlsxOwned = signal(false);
   readonly busy = signal(false);
+  readonly uploadingImage = signal<'product' | 'variant' | null>(null);
   readonly message = signal('');
   readonly error = signal('');
   readonly listLoaded = signal(false);
@@ -50,6 +52,10 @@ export class AdminProducts implements OnInit {
   readonly trendingLoaded = signal(false);
   readonly trendingError = signal('');
   readonly trendingMessage = signal('');
+  readonly recoveryItems = signal<DeletionRecovery[]>([]);
+  private readonly storageChanged = (event: StorageEvent) => {
+    if (!event.key || event.key === DELETION_RECOVERY_KEY || event.key.startsWith(DELETION_RECOVERY_PREFIX)) this.recoveryItems.set(loadRecovery());
+  };
   readonly expandedActions = signal<Set<string>>(new Set());
   toggleActions(key: string) {
     this.expandedActions.update(current => {
@@ -71,6 +77,7 @@ export class AdminProducts implements OnInit {
   private draggedTrendingIndex: number | null = null;
   private draggedImage: { index: number; variant: boolean } | null = null;
   variantDescription = '';
+  variantCustomName = '';
   priceText = '';
   priceInvalid = false;
   filters: AdminProductFilters = { search: '', status: '', trending: '', category: '' };
@@ -81,10 +88,14 @@ export class AdminProducts implements OnInit {
   private originalHidden: boolean | null = null;
 
   ngOnInit() {
+    this.recoveryItems.set(loadRecovery());
+    globalThis.addEventListener?.('storage', this.storageChanged);
     if (this.mode === 'list') { void this.refresh(); void this.loadCategories(); }
     else if (this.productId) void this.loadEditor();
     else this.editorLoaded.set(true);
   }
+
+  ngOnDestroy() { globalThis.removeEventListener?.('storage', this.storageChanged); }
 
   async loadEditor() {
     if (!this.productId) return;
@@ -294,7 +305,7 @@ export class AdminProducts implements OnInit {
     this.originalTrending = { isTrending: Boolean(product.isTrending) };
     this.editingId.set(product.id);
     this.xlsxOwned.set(Boolean(product.xlsxOwned));
-    this.draft = { sku: product.sku, slug: product.slug, name: product.name, description: product.description,
+    this.draft = { sku: product.sku, slug: product.slug, name: product.name, customName: product.customName ?? null, description: product.description,
       brandName: product.brandName, priceMinor: product.priceMinor, currency: product.currency,
       isActive: Boolean(product.isActive), isTrending: Boolean(product.isTrending), trendingSortOrder: product.trendingSortOrder };
     this.priceText = product.priceMinor === null ? '' : String(product.priceMinor).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
@@ -336,10 +347,13 @@ export class AdminProducts implements OnInit {
   async removeProduct(product: AdminProduct) {
     if (!confirm(`Xóa ${product.name}? Không thể hoàn tác thao tác này.`)) return;
     await this.run(async () => {
-      await this.api.deleteProduct(product.id, this.csrfToken);
+      const item: DeletionRecovery = { recordId: crypto.randomUUID(), kind: 'product', productId: product.id, status: 'uncertain' };
+      if (!this.remember(item)) return;
+      const result = await this.sendDeletion(item);
+      this.recordDeletion(item, result);
       await this.loadProducts(this.offset());
       if (this.editingId() === product.id) this.create();
-      this.message.set('Đã xóa sản phẩm.');
+      if (result.outcome !== 'cleanup_pending') this.message.set('Đã xóa sản phẩm.');
     });
   }
 
@@ -352,11 +366,14 @@ export class AdminProducts implements OnInit {
       this.error.set('Chọn ảnh JPEG, PNG, WebP hoặc GIF không quá 5 MiB.'); return;
     }
     await this.run(async () => {
-      const { url } = await this.api.uploadImage(file, this.csrfToken);
-      try { await this.api.attachImage(id, url, this.csrfToken); }
-      catch { this.error.set('Ảnh đã tải lên nhưng không thể gắn vào sản phẩm.'); return; }
-      this.images.set((await this.api.images(id)).images);
-      this.message.set('Đã tải lên và gắn ảnh.');
+      this.uploadingImage.set('product');
+      try {
+        const { url } = await this.api.uploadImage(file, this.csrfToken);
+        try { await this.api.attachImage(id, url, this.csrfToken); }
+        catch { this.error.set('Ảnh đã tải lên nhưng không thể gắn vào sản phẩm.'); return; }
+        this.images.set((await this.api.images(id)).images);
+        this.message.set('Đã tải lên và gắn ảnh.');
+      } finally { this.uploadingImage.set(null); }
     });
   }
 
@@ -364,10 +381,96 @@ export class AdminProducts implements OnInit {
     const id = this.editingId();
     if (!id || !confirm('Xóa ảnh khỏi sản phẩm và các biến thể?')) return;
     await this.run(async () => {
-      await this.api.deleteImage(id, image.id, this.csrfToken);
+      const item: DeletionRecovery = { recordId: crypto.randomUUID(), kind: 'gallery', productId: id, imageId: image.id, status: 'uncertain' };
+      if (!this.remember(item)) return;
+      const result = await this.sendDeletion(item);
+      this.recordDeletion(item, result);
       this.images.set((await this.api.images(id)).images);
       if (this.editingId() === id && this.selectedVariant()) await this.selectVariant(this.selectedVariant());
-      this.message.set('Đã xóa ảnh.');
+      if (result.outcome !== 'cleanup_pending') this.message.set('Đã gỡ ảnh khỏi sản phẩm.');
+    });
+  }
+
+  recoveryTarget(item: DeletionRecovery): string { return recoveryTarget(item); }
+
+  private remember(item: DeletionRecovery): boolean {
+    try {
+      if (!validRecovery(item)) throw new Error('Invalid target');
+      putRecovery(item);
+      this.recoveryItems.set(loadRecovery());
+      return true;
+    } catch {
+      this.error.set('Không thể lưu thông tin khôi phục hoặc mã không hợp lệ; chưa gửi yêu cầu xóa.');
+      return false;
+    }
+  }
+
+  private recordDeletion(item: DeletionRecovery, result: { ok: boolean; outcome?: 'removed' | 'cleanup_pending'; operationId?: string }): void {
+    if (result.outcome === 'cleanup_pending') {
+      const next: DeletionRecovery = { ...item, status: 'pending' };
+      const withId = result.operationId ? { ...next, operationId: result.operationId } : next;
+      if (!this.remember(validRecovery(withId) ? withId : next)) {
+        this.error.set('Yêu cầu đã được gửi nhưng không thể lưu trạng thái khôi phục mới; giữ lại thông tin hiện có.');
+      }
+      return;
+    }
+    if (result.ok && result.outcome === 'removed') {
+      try { removeRecovery(item); this.recoveryItems.set(loadRecovery()); }
+      catch { this.error.set('Đã nhận phản hồi xóa nhưng không thể cập nhật thông tin khôi phục.'); }
+    } else if (result.ok && !result.outcome) {
+      this.remember({ ...item, status: 'review' });
+    }
+  }
+
+  private async sendDeletion(item: DeletionRecovery) {
+    try {
+      return item.kind === 'product'
+        ? await this.api.deleteProduct(item.productId, this.csrfToken)
+        : await this.api.deleteImage(item.productId, item.imageId!, this.csrfToken);
+    } catch (error) {
+      if (error instanceof HttpErrorResponse && (error.status === 404 || error.status === 409)) {
+        this.remember({ ...item, status: 'review' });
+      }
+      throw error;
+    }
+  }
+
+  dismissRecovery(item: DeletionRecovery): void {
+    if (!validRecovery(item) || !confirm('Chỉ xóa thông báo trên trình duyệt, không xác nhận dữ liệu hoặc tệp đã được xóa. Bạn đã tự kiểm tra và muốn bỏ thông báo?')) return;
+    try { removeRecovery(item); this.recoveryItems.set(loadRecovery()); }
+    catch { this.error.set('Không thể xóa thông báo khôi phục trên trình duyệt.'); }
+  }
+
+  async retryDeletion(item: DeletionRecovery): Promise<void> {
+    if (!validRecovery(item) || !confirm('Thử lại yêu cầu xóa này? Nếu yêu cầu trước chưa được thực hiện, thao tác này có thể xóa dữ liệu.')) return;
+    await this.run(async () => {
+      const related = loadRecovery().filter(existing => recoveryTarget(existing) === recoveryTarget(item));
+      const attempt: DeletionRecovery = { ...item, recordId: crypto.randomUUID() };
+      if (!this.remember(attempt)) return;
+      let result: Awaited<ReturnType<AdminProducts['sendDeletion']>>;
+      try {
+        result = await this.sendDeletion(attempt);
+      } catch (error) {
+        try { removeRecovery(item); this.recoveryItems.set(loadRecovery()); } catch { /* Keep both records if compaction fails. */ }
+        throw error;
+      }
+      this.recordDeletion(attempt, result);
+      if (result.outcome === 'removed') {
+        try { for (const previous of related) removeRecovery(previous); this.recoveryItems.set(loadRecovery()); }
+        catch { this.error.set('Đã nhận phản hồi xóa nhưng không thể cập nhật thông tin khôi phục.'); }
+        this.message.set('Đã hoàn tất yêu cầu xóa.');
+      } else {
+        try { removeRecovery(item); this.recoveryItems.set(loadRecovery()); }
+        catch { this.error.set('Không thể cập nhật thông tin khôi phục trên trình duyệt.'); }
+      }
+      try {
+        if (item.kind === 'product' && this.mode === 'list') await this.loadProducts(this.offset());
+        if (item.kind === 'product' && this.editingId() === item.productId) this.create();
+        if (item.kind === 'gallery' && this.editingId() === item.productId) {
+          this.images.set((await this.api.images(item.productId)).images);
+          if (this.selectedVariant()) await this.selectVariant(this.selectedVariant());
+        }
+      } catch { this.error.set('Đã nhận phản hồi xóa nhưng không thể tải lại dữ liệu; hãy tải lại trang.'); }
     });
   }
 
@@ -383,6 +486,7 @@ export class AdminProducts implements OnInit {
     }
     let stage: 'upload' | 'attach' | 'assign' | 'refresh' = 'upload';
     await this.run(async () => {
+      this.uploadingImage.set('variant');
       try {
         const { url } = await this.api.uploadImage(file, this.csrfToken);
         stage = 'attach';
@@ -416,7 +520,7 @@ export class AdminProducts implements OnInit {
           : stage === 'attach' ? 'Ảnh đã tải lên nhưng chưa thể thêm vào sản phẩm.'
           : stage === 'assign' ? 'Ảnh đã thêm vào sản phẩm nhưng chưa thể gắn vào biến thể. Hãy tải lại và chọn ảnh trong thư viện.'
           : 'Ảnh đã thêm vào sản phẩm và biến thể, nhưng không thể tải lại danh sách. Hãy tải lại trang.');
-      }
+      } finally { this.uploadingImage.set(null); }
     });
   }
 
@@ -452,7 +556,11 @@ export class AdminProducts implements OnInit {
     this.selectedVariant.set(id); this.selectedImages.set([]);
     this.variantImagesVersion = '';
     this.variantImagesState.set('idle');
-    if (changed) this.variantDescription = this.variants().find(item => item.id === id)?.description ?? '';
+    if (changed) {
+      const variant = this.variants().find(item => item.id === id);
+      this.variantDescription = variant?.description ?? '';
+      this.variantCustomName = variant?.customName ?? '';
+    }
     const productId = this.editingId();
     if (!id || !productId) return;
     this.variantImagesState.set('loading');
@@ -510,6 +618,17 @@ export class AdminProducts implements OnInit {
       await this.api.saveVariantDescription(productId, variantId, description, this.csrfToken);
       this.variants.update(items => items.map(item => item.id === variantId ? { ...item, description } : item));
       this.message.set('Đã lưu mô tả biến thể.');
+    });
+  }
+
+  async saveVariantCustomName() {
+    const productId = this.editingId(), variantId = this.selectedVariant();
+    if (!productId || !variantId) return;
+    const customName = this.variantCustomName.trim() || null;
+    await this.run(async () => {
+      await this.api.saveVariantCustomName(productId, variantId, customName, this.csrfToken);
+      this.variants.update(items => items.map(item => item.id === variantId ? { ...item, customName } : item));
+      this.message.set('Đã lưu tên tùy chỉnh của biến thể.');
     });
   }
 

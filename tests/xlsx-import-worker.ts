@@ -127,6 +127,9 @@ export default {
       check(baseline === await snapshot(rows), 'restored variant changed snapshot');
       await db.prepare("INSERT INTO website_product_settings (product_id, seo_title, is_hidden, created_at, updated_at) VALUES (?, 'Owner', 1, 'now', 'now')").bind(productId).run();
       await db.prepare("UPDATE product_images SET r2_key = 'keep' WHERE product_id = ?").bind(productId).run();
+      // Arrange: editorial names on both an imported product and one variant.
+      await db.prepare("UPDATE products SET custom_name = 'Owner product' WHERE id = ?").bind(productId).run();
+      await db.prepare("UPDATE product_variants SET custom_name = 'Owner variant' WHERE id = ?").bind(mappings.results[0].variant_id).run();
       const beforeDescription = await previewXlsxImport(db, rows);
       await db.prepare('UPDATE product_variants SET description = ? WHERE id = ?').bind('Editorial variant', mappings.results[0].variant_id).run();
       let descriptionStale = false;
@@ -134,6 +137,10 @@ export default {
       check(descriptionStale, 'variant description change accepted stale preview');
       const replay = await applyXlsxImport(db, rows, digest, await snapshot(rows));
       check(replay.updated === 2 && replay.created === 0, 'replay counts');
+      // Assert: reimport preserves overrides without changing provider names.
+      const customNames = await db.prepare('SELECT p.name AS product_name, p.custom_name AS product_custom, v.custom_name AS variant_custom FROM products p JOIN product_variants v ON v.product_id = p.id WHERE p.id = ? AND v.id = ?')
+        .bind(productId, mappings.results[0].variant_id).first<{ product_name: string; product_custom: string | null; variant_custom: string | null }>();
+      check(customNames?.product_name === 'Example' && customNames.product_custom === 'Owner product' && customNames.variant_custom === 'Owner variant', 'reimport must preserve custom names');
       const editorialVariant = await db.prepare('SELECT description FROM product_variants WHERE id = ?').bind(mappings.results[0].variant_id).first<{ description: string | null }>();
       check(editorialVariant?.description === 'Editorial variant', 'reimport changed variant description');
       const again = await db.prepare('SELECT sku, product_id, variant_id FROM xlsx_variant_mappings ORDER BY sku').all();

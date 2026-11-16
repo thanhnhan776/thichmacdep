@@ -5,6 +5,7 @@ import { vi } from 'vitest';
 import { AdminApi, type AdminProduct } from './admin-api';
 import { AdminProducts } from './admin-products';
 import { routes } from './app.routes';
+import { DELETION_RECOVERY_KEY, DELETION_RECOVERY_PREFIX, loadRecovery, putRecovery } from './deletion-recovery';
 
 describe('admin products API', () => {
   it('updates website visibility with encoded id, credentials and CSRF', async () => {
@@ -364,6 +365,9 @@ describe('trending product ordering', () => {
 });
 
 describe('admin product editor', () => {
+  afterEach(() => {
+    for (const key of Object.keys(localStorage)) if (key === DELETION_RECOVERY_KEY || key.startsWith(DELETION_RECOVERY_PREFIX)) localStorage.removeItem(key);
+  });
   const product: AdminProduct = { id: 'p', sku: null, slug: 'test', name: 'Test', description: null, brandName: null,
     priceMinor: null, currency: 'VND', isActive: 1, isTrending: 0, trendingSortOrder: 0, xlsxOwned: 0 };
   it('moves product and variant images to either edge and disables boundary and busy controls', async () => {
@@ -742,6 +746,28 @@ describe('admin product editor', () => {
     expect(routes.find(route => route.path === 'admin/import')?.data?.['section']).toBe('import');
   });
 
+  it.each(['product', 'variant'] as const)('shows and clears the %s upload status', async (kind) => {
+    let resolveUpload!: (value: { url: string }) => void;
+    const api = {
+      uploadImage: vi.fn().mockImplementation(() => new Promise(resolve => { resolveUpload = resolve; })),
+      attachImage: vi.fn().mockResolvedValue({ id: 'new' }),
+      attachVariantImage: vi.fn().mockResolvedValue({ ok: true }),
+      images: vi.fn().mockResolvedValue({ images: [], version: 'v1' }),
+    };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const fixture = TestBed.createComponent(AdminProducts), component = fixture.componentInstance;
+    component.mode = 'editor'; component.editorLoaded.set(true); component.editingId.set('p');
+    if (kind === 'variant') await component.selectVariant('v');
+    fixture.detectChanges();
+    const input = document.createElement('input');
+    Object.defineProperty(input, 'files', { value: [new File(['x'], 'x.png', { type: 'image/png' })] });
+    const pending = kind === 'product' ? component.upload({ target: input } as unknown as Event) : component.uploadVariant({ target: input } as unknown as Event);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.upload-status[role="status"]')?.textContent).toContain('Đang tải ảnh lên');
+    resolveUpload({ url: 'url' }); await pending; fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.upload-status')).toBeNull();
+  });
+
   it('reports a failed image attachment without claiming success', async () => {
     const api = {
       products: vi.fn().mockResolvedValue({ products: [], total: 0 }),
@@ -759,6 +785,7 @@ describe('admin product editor', () => {
     expect(api.attachImage).toHaveBeenCalled();
     expect(fixture.componentInstance.error()).toContain('không thể gắn vào sản phẩm');
     expect(fixture.componentInstance.message()).toBe('');
+    expect(fixture.componentInstance.uploadingImage()).toBeNull();
   });
 
   it('uploads to the product library and appends to the selected variant', async () => {
@@ -854,6 +881,242 @@ describe('admin product editor', () => {
     await fixture.componentInstance.removeProduct(product);
     expect(api.products).toHaveBeenLastCalledWith(50, 0);
     expect(fixture.componentInstance.offset()).toBe(0);
+    vi.restoreAllMocks();
+  });
+
+  it('reports pending object cleanup after removing a product', async () => {
+    const api = {
+      products: vi.fn().mockResolvedValue({ products: [], total: 0 }),
+      deleteProduct: vi.fn().mockResolvedValue({ ok: true, outcome: 'cleanup_pending', operationId: 'operation-123' }),
+    };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const fixture = TestBed.createComponent(AdminProducts);
+    fixture.detectChanges(); await fixture.whenStable();
+    await vi.waitFor(() => expect(fixture.componentInstance.busy()).toBe(false));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await fixture.componentInstance.removeProduct(product);
+    expect(fixture.componentInstance.recoveryItems()[0].operationId).toBe('operation-123');
+    expect(fixture.componentInstance.recoveryItems()[0].status).toBe('pending');
+    expect(fixture.componentInstance.recoveryTarget(fixture.componentInstance.recoveryItems()[0])).toBe('/api/admin/products/p');
+    vi.restoreAllMocks();
+  });
+
+  it('preserves product cleanup recovery details when refresh fails', async () => {
+    const api = {
+      products: vi.fn().mockResolvedValueOnce({ products: [product], total: 1 }).mockRejectedValue(new Error('refresh failed')),
+      deleteProduct: vi.fn().mockResolvedValue({ ok: true, outcome: 'cleanup_pending', operationId: 'product-op' }),
+    };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const fixture = TestBed.createComponent(AdminProducts);
+    fixture.detectChanges(); await fixture.whenStable();
+    await vi.waitFor(() => expect(fixture.componentInstance.busy()).toBe(false));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await fixture.componentInstance.removeProduct(product);
+    fixture.detectChanges();
+    expect(fixture.componentInstance.recoveryItems()[0].operationId).toBe('product-op');
+    expect(fixture.nativeElement.textContent).toContain('DELETE /api/admin/products/p');
+    expect(fixture.componentInstance.listError()).toBe(true);
+    vi.restoreAllMocks();
+  });
+
+  it('preserves gallery cleanup recovery details when refresh fails', async () => {
+    const image = { id: 'image-1', url: '/a.png', position: 0 };
+    const api = {
+      images: vi.fn().mockRejectedValue(new Error('refresh failed')),
+      deleteImage: vi.fn().mockResolvedValue({ ok: true, outcome: 'cleanup_pending', operationId: 'gallery-op' }),
+    };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const fixture = TestBed.createComponent(AdminProducts);
+    const component = fixture.componentInstance;
+    component.mode = 'editor'; component.editingId.set('p'); component.editorLoaded.set(true);
+    fixture.detectChanges(); await fixture.whenStable();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await component.removeImage(image);
+    fixture.detectChanges();
+    expect(component.recoveryItems()[0].operationId).toBe('gallery-op');
+    expect(fixture.nativeElement.textContent).toContain('DELETE /api/admin/products/p/images/image-1');
+    expect(component.error()).toBeTruthy();
+    vi.restoreAllMocks();
+  });
+
+  it('persists an uncertain product delete before sending and retries after reload with CSRF', async () => {
+    const api = {
+      products: vi.fn().mockResolvedValue({ products: [], total: 0 }),
+      deleteProduct: vi.fn().mockImplementationOnce(() => {
+        expect(loadRecovery().some(item => item.productId === 'p')).toBe(true);
+        return Promise.reject(new HttpErrorResponse({ status: 503 }));
+      }).mockResolvedValueOnce({ ok: true, outcome: 'removed', operationId: 'complete-op' }),
+    };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const first = TestBed.createComponent(AdminProducts);
+    first.componentInstance.csrfToken = 'csrf'; first.detectChanges(); await first.whenStable();
+    await vi.waitFor(() => expect(first.componentInstance.busy()).toBe(false));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await first.componentInstance.removeProduct(product);
+    expect(first.componentInstance.recoveryItems()[0].status).toBe('uncertain');
+    first.destroy();
+    const second = TestBed.createComponent(AdminProducts);
+    second.componentInstance.csrfToken = 'new-csrf'; second.detectChanges(); await second.whenStable();
+    await vi.waitFor(() => expect(second.componentInstance.busy()).toBe(false));
+    await second.componentInstance.retryDeletion(second.componentInstance.recoveryItems()[0]);
+    expect(api.deleteProduct).toHaveBeenLastCalledWith('p', 'new-csrf');
+    expect(second.componentInstance.recoveryItems()).toEqual([]);
+    expect(loadRecovery()).toEqual([]);
+    vi.restoreAllMocks();
+  });
+
+  it('persists pending gallery cleanup across reload and keeps it when cleanup remains disabled', async () => {
+    const api = {
+      images: vi.fn().mockResolvedValue({ images: [] }),
+      deleteImage: vi.fn().mockResolvedValue({ ok: true, outcome: 'cleanup_pending', operationId: 'gallery-op' }),
+    };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const first = TestBed.createComponent(AdminProducts);
+    first.componentInstance.mode = 'editor'; first.componentInstance.editingId.set('p');
+    first.detectChanges(); await first.whenStable();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await first.componentInstance.removeImage({ id: 'image-1', url: '/a', position: 0 });
+    first.destroy();
+    const second = TestBed.createComponent(AdminProducts);
+    second.componentInstance.mode = 'editor'; second.componentInstance.csrfToken = 'csrf';
+    second.detectChanges(); await second.whenStable();
+    expect(second.componentInstance.recoveryItems()[0]).toMatchObject({ status: 'pending', operationId: 'gallery-op' });
+    await second.componentInstance.retryDeletion(second.componentInstance.recoveryItems()[0]);
+    expect(api.deleteImage).toHaveBeenLastCalledWith('p', 'image-1', 'csrf');
+    expect(second.componentInstance.recoveryItems().every(item => item.status === 'pending')).toBe(true);
+    vi.restoreAllMocks();
+  });
+
+  it('rejects unsafe stored retry targets without making requests', async () => {
+    localStorage.setItem(DELETION_RECOVERY_KEY, JSON.stringify([{ kind: 'gallery', productId: '../admin', imageId: 'x', status: 'pending' }]));
+    const api = { deleteImage: vi.fn() };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const fixture = TestBed.createComponent(AdminProducts);
+    fixture.componentInstance.mode = 'editor'; fixture.detectChanges(); await fixture.whenStable();
+    expect(fixture.componentInstance.recoveryItems()).toEqual([]);
+    expect(api.deleteImage).not.toHaveBeenCalled();
+  });
+
+  it('keeps interleaved tab records and synchronizes the UI', async () => {
+    const api = { products: vi.fn().mockResolvedValue({ products: [], total: 0 }),
+      deleteProduct: vi.fn().mockRejectedValue(new Error('network')) };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const first = TestBed.createComponent(AdminProducts), second = TestBed.createComponent(AdminProducts);
+    first.detectChanges(); second.detectChanges(); await Promise.all([first.whenStable(), second.whenStable()]);
+    await vi.waitFor(() => expect(first.componentInstance.busy() || second.componentInstance.busy()).toBe(false));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await first.componentInstance.removeProduct({ ...product, id: 'tab-a' });
+    await second.componentInstance.removeProduct({ ...product, id: 'tab-b' });
+    window.dispatchEvent(new StorageEvent('storage', { key: DELETION_RECOVERY_PREFIX + 'external' }));
+    expect(loadRecovery().map(item => item.productId).sort()).toEqual(['tab-a', 'tab-b']);
+    expect(first.componentInstance.recoveryItems()).toHaveLength(2);
+    first.componentInstance.dismissRecovery(first.componentInstance.recoveryItems().find(item => item.productId === 'tab-a')!);
+    window.dispatchEvent(new StorageEvent('storage', { key: DELETION_RECOVERY_PREFIX + 'external' }));
+    expect(second.componentInstance.recoveryItems().map(item => item.productId)).toEqual(['tab-b']);
+    vi.restoreAllMocks();
+  });
+
+  it('does not cap independent recovery records at 100', () => {
+    for (let index = 0; index < 105; index++) putRecovery({ recordId: `record-${index}`, kind: 'product', productId: `product-${index}`, status: 'uncertain' });
+    expect(loadRecovery()).toHaveLength(105);
+  });
+
+  it.each([404, 409])('keeps a review record after HTTP %s until explicitly dismissed', async status => {
+    const api = { deleteImage: vi.fn().mockRejectedValue(new HttpErrorResponse({ status })) };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const fixture = TestBed.createComponent(AdminProducts);
+    fixture.componentInstance.mode = 'editor'; fixture.componentInstance.editingId.set('p');
+    fixture.detectChanges(); await fixture.whenStable();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await fixture.componentInstance.removeImage({ id: 'image-1', url: '/a', position: 0 });
+    expect(fixture.componentInstance.recoveryItems()[0].status).toBe('review');
+    fixture.componentInstance.dismissRecovery(fixture.componentInstance.recoveryItems()[0]);
+    expect(loadRecovery()).toEqual([]);
+    vi.restoreAllMocks();
+  });
+
+  it('refreshes gallery and selected variant after successful retry', async () => {
+    putRecovery({ recordId: 'retry-gallery', kind: 'gallery', productId: 'p', imageId: 'image-1', status: 'pending', operationId: 'operation-1' });
+    const api = { deleteImage: vi.fn().mockResolvedValue({ ok: true, outcome: 'removed' }),
+      images: vi.fn().mockResolvedValue({ images: [], version: 'version-1' }) };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const fixture = TestBed.createComponent(AdminProducts), component = fixture.componentInstance;
+    component.mode = 'editor'; component.editingId.set('p'); component.selectedVariant.set('variant-1');
+    fixture.detectChanges(); await fixture.whenStable();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await component.retryDeletion(component.recoveryItems()[0]);
+    expect(api.images).toHaveBeenCalledWith('p');
+    expect(api.images).toHaveBeenCalledWith('p', 'variant-1');
+    expect(loadRecovery()).toEqual([]);
+    vi.restoreAllMocks();
+  });
+
+  it('retains successful retry outcome if catalog refresh fails', async () => {
+    putRecovery({ recordId: 'retry-product', kind: 'product', productId: 'p', status: 'pending', operationId: 'operation-1' });
+    const api = { products: vi.fn().mockResolvedValueOnce({ products: [], total: 0 }).mockRejectedValue(new Error('refresh failed')),
+      deleteProduct: vi.fn().mockResolvedValue({ ok: true, outcome: 'removed' }) };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const fixture = TestBed.createComponent(AdminProducts), component = fixture.componentInstance;
+    fixture.detectChanges(); await fixture.whenStable();
+    await vi.waitFor(() => expect(component.busy()).toBe(false));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await component.retryDeletion(component.recoveryItems()[0]);
+    expect(component.message()).toContain('hoàn tất');
+    expect(component.error()).toContain('không thể tải lại');
+    expect(loadRecovery()).toEqual([]);
+    vi.restoreAllMocks();
+  });
+
+  it('clears the product editor after a successful product deletion retry', async () => {
+    putRecovery({ recordId: 'editor-retry', kind: 'product', productId: 'p', status: 'pending' });
+    const api = { deleteProduct: vi.fn().mockResolvedValue({ ok: true, outcome: 'removed' }) };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const fixture = TestBed.createComponent(AdminProducts), component = fixture.componentInstance;
+    component.mode = 'editor'; component.editingId.set('p');
+    fixture.detectChanges(); await fixture.whenStable();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await component.retryDeletion(component.recoveryItems()[0]);
+    expect(component.editingId()).toBeNull();
+    vi.restoreAllMocks();
+  });
+
+  it('keeps one recoverable notice across repeated pending and failed retries, then clears it', async () => {
+    putRecovery({ recordId: 'original-retry', kind: 'product', productId: 'p', status: 'pending', operationId: 'operation-1' });
+    const api = { products: vi.fn().mockResolvedValue({ products: [], total: 0 }),
+      deleteProduct: vi.fn()
+        .mockResolvedValueOnce({ ok: true, outcome: 'cleanup_pending', operationId: 'operation-1' })
+        .mockRejectedValueOnce(new Error('network failure'))
+        .mockResolvedValueOnce({ ok: true, outcome: 'removed', operationId: 'operation-1' }) };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const fixture = TestBed.createComponent(AdminProducts), component = fixture.componentInstance;
+    fixture.detectChanges(); await fixture.whenStable();
+    await vi.waitFor(() => expect(component.busy()).toBe(false));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await component.retryDeletion(component.recoveryItems()[0]);
+    expect(loadRecovery()).toHaveLength(1);
+    await component.retryDeletion(component.recoveryItems()[0]);
+    expect(loadRecovery()).toHaveLength(1);
+    expect(loadRecovery()[0]).toMatchObject({ status: 'pending', operationId: 'operation-1' });
+    await component.retryDeletion(component.recoveryItems()[0]);
+    expect(loadRecovery()).toEqual([]);
+    vi.restoreAllMocks();
+  });
+
+  it('does not clear a newer cross-tab attempt when an earlier retry succeeds', async () => {
+    putRecovery({ recordId: 'prior-attempt', kind: 'product', productId: 'p', status: 'pending' });
+    let finish!: (value: { ok: boolean; outcome: 'removed' }) => void;
+    const api = { products: vi.fn().mockResolvedValue({ products: [], total: 0 }),
+      deleteProduct: vi.fn().mockReturnValue(new Promise(resolve => { finish = resolve; })) };
+    TestBed.configureTestingModule({ imports: [AdminProducts], providers: [{ provide: AdminApi, useValue: api }] });
+    const fixture = TestBed.createComponent(AdminProducts), component = fixture.componentInstance;
+    fixture.detectChanges(); await fixture.whenStable();
+    await vi.waitFor(() => expect(component.busy()).toBe(false));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const retry = component.retryDeletion(component.recoveryItems()[0]);
+    putRecovery({ recordId: 'newer-tab-attempt', kind: 'product', productId: 'p', status: 'uncertain' });
+    finish({ ok: true, outcome: 'removed' });
+    await retry;
+    expect(loadRecovery().map(item => item.recordId)).toEqual(['newer-tab-attempt']);
     vi.restoreAllMocks();
   });
 });

@@ -1,3 +1,12 @@
+@for (item of recoveryItems(); track item.recordId) {
+  <section class="card" role="status">
+    <p>{{ item.status === 'pending' ? 'Đã gỡ dữ liệu; việc dọn tệp đang chờ xử lý.' : item.status === 'review' ? 'Cần tự kiểm tra: phản hồi không xác nhận tệp đã được xóa.' : 'Chưa rõ kết quả xóa; yêu cầu có thể đã được thực hiện.' }}
+      @if (item.operationId) { Mã: {{ item.operationId }}. }
+      Mục cần kiểm tra: DELETE {{ recoveryTarget(item) }}.</p>
+    <button type="button" class="secondary" (click)="retryDeletion(item)" [disabled]="busy()">Thử lại yêu cầu xóa</button>
+    <button type="button" class="secondary" (click)="dismissRecovery(item)" [disabled]="busy()">Đã tự kiểm tra, bỏ thông báo</button>
+  </section>
+}
 @if (mode === 'list') {
 @if (trendingView()) {
 <section class="card trending-list" aria-labelledby="trending-title">
@@ -97,6 +106,8 @@
   <form (ngSubmit)="save()" #productForm="ngForm">
     <fieldset [disabled]="busy()">
     <label for="product-name">Tên sản phẩm</label><input id="product-name" name="name" required maxlength="200" [disabled]="xlsxOwned()" [(ngModel)]="draft.name">
+    <label for="product-custom-name">Tên tùy chỉnh</label><input id="product-custom-name" name="customName" maxlength="200" [(ngModel)]="draft.customName" aria-describedby="product-custom-name-hint">
+    <p id="product-custom-name-hint">Để trống để dùng tên gốc.</p>
     <label for="product-slug">Slug</label><input id="product-slug" name="slug" required maxlength="200" pattern="[a-z0-9]+(-[a-z0-9]+)*" [(ngModel)]="draft.slug">
     <label for="product-sku">SKU</label><input id="product-sku" name="sku" maxlength="200" [disabled]="xlsxOwned()" [(ngModel)]="draft.sku">
     <label for="product-brand">Thương hiệu</label><input id="product-brand" name="brand" maxlength="200" [disabled]="xlsxOwned()" [(ngModel)]="draft.brandName">
@@ -125,6 +136,7 @@
     <h2 id="images-title">Ảnh sản phẩm</h2>
     <label class="upload-label" for="product-image">Chọn ảnh để tải lên</label>
     <input class="upload-input" id="product-image" type="file" accept="image/jpeg,image/png,image/webp,image/gif" (change)="upload($event)" [disabled]="busy()" aria-describedby="upload-hint">
+    @if (uploadingImage() === 'product') { <p class="upload-status" role="status"><span class="upload-spinner" aria-hidden="true"></span>Đang tải ảnh lên và cập nhật sản phẩm…</p> }
     <p id="upload-hint">JPEG, PNG, WebP hoặc GIF, tối đa 5 MiB. Kéo thả hoặc dùng nút mũi tên để sắp xếp.</p>
     <ol>
       @for (image of images(); track image.id; let index = $index) {
@@ -151,11 +163,15 @@
     </select>
     @if (!variants().length) { <p>Sản phẩm chưa có biến thể.</p> }
     @if (selectedVariant()) {
+      <label for="variant-custom-name">Tên tùy chỉnh của biến thể</label><input id="variant-custom-name" maxlength="200" [(ngModel)]="variantCustomName" [disabled]="busy()" aria-describedby="variant-custom-name-hint">
+      <p id="variant-custom-name-hint">Để trống để dùng tên gốc.</p>
+      <button type="button" (click)="saveVariantCustomName()" [disabled]="busy()">Lưu tên biến thể</button>
       <label for="variant-description">Mô tả biến thể</label><textarea id="variant-description" maxlength="20000" rows="4" [(ngModel)]="variantDescription" [disabled]="busy()"></textarea>
       <button type="button" (click)="saveVariantDescription()" [disabled]="busy()">Lưu mô tả biến thể</button>
       <p>Chọn ảnh sản phẩm cho biến thể. Nếu không chọn, cửa hàng sẽ dùng ảnh sản phẩm.</p>
       <label class="upload-label" for="variant-image">Tải ảnh lên cho biến thể</label>
       <input class="upload-input" id="variant-image" type="file" accept="image/jpeg,image/png,image/webp,image/gif" (change)="uploadVariant($event)" [disabled]="busy() || variantImagesState() !== 'ready'" aria-describedby="variant-upload-hint">
+      @if (uploadingImage() === 'variant') { <p class="upload-status" role="status"><span class="upload-spinner" aria-hidden="true"></span>Đang tải ảnh lên và cập nhật biến thể…</p> }
       <p id="variant-upload-hint">Ảnh cũng được thêm vào thư viện ảnh sản phẩm. JPEG, PNG, WebP hoặc GIF, tối đa 5 MiB.</p>
       @if (variantImagesState() === 'loading') { <p>Đang tải ảnh biến thể...</p> }
       @if (variantImagesState() === 'error') {

@@ -25,6 +25,7 @@ function variantAttributes(variant: Variant): { label: string; value: string }[]
 }
 
 export function variantLabel(variant: Variant): string {
+  if (variant.customName?.trim()) return variant.customName.trim();
   const attributes = variantAttributes(variant);
   return attributes.length ? attributes.map(({ label, value }) => `${label}: ${value}`).join(' / ') : variant.name;
 }

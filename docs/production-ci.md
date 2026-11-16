@@ -13,7 +13,9 @@ The workflow definition in the pushed commit determines what runs on a push. Thi
 
 ## Execution and recovery
 
-The manual deployment checks out the selected dispatch SHA and independently installs the locked dependencies with Node 24 and pnpm, validates configuration, runs API typechecking and API, sync, storefront, SSR and catalog tests, and builds the storefront before any remote operation. It does not rely on an earlier CI run. It then applies D1 migrations, deploys the API with both production variables, deploys the storefront, and checks `/api/health` through the public storefront. The health check only confirms that endpoint responds with `status: ok`; it is not a complete production smoke test.
+The manual deployment checks out the selected dispatch SHA and independently installs the locked dependencies with Node 24 and pnpm, validates configuration, runs API typechecking and API, sync, storefront, SSR and catalog tests, and builds the storefront before any remote operation. It does not rely on an earlier CI run. It then applies D1 migrations, backfills normalized custom product names, deploys the API with both production variables, deploys the storefront, and checks `/api/health` through the public storefront. The health check only confirms that endpoint responds with `status: ok`; it is not a complete production smoke test.
+
+The custom-name backfill processes at most 100 rows per query and is resumable: an interrupted deployment can be rerun, and only rows still missing a normalized value are processed. A backfill error fails deployment before either Worker is deployed. The production token needs D1 query permissions as well as migration permissions. `pnpm db:migrate:local` also runs the backfill for an existing local database. Admin writes maintain both values; direct database writers must maintain the normalized column too.
 
 Deployments are serialized and an in-progress run is not canceled, but GitHub concurrency can replace a pending run with a newer one. Do not rely on every intermediate commit deploying.
 

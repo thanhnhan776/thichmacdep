@@ -50,6 +50,12 @@ describe('product detail resolver', () => {
 });
 
 describe('product detail page', () => {
+  it('prefers nonblank custom variant names and retains attribute fallback', () => {
+    const variant = { ...product.variants[0], attributesJson: '{"size":"M"}' };
+    expect(variantLabel({ ...variant, customName: '  Special  ' })).toBe('Special');
+    expect(variantLabel({ ...variant, customName: '  ' })).toBe('size: M');
+    expect(variantLabel({ ...variant, customName: null, attributesJson: null })).toBe(variant.name);
+  });
   it('switches galleries in assignment order and resets the selected thumbnail', () => {
     const first = { id: 'first', url: '/first.jpg', altText: null, position: 0 };
     const second = { id: 'second', url: '/second.jpg', altText: null, position: 1 };

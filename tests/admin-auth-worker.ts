@@ -4,6 +4,10 @@ import { createAdminAuthRoutes } from '../apps/api/src/routes/admin-auth.ts';
 import { createAdminImportRoutes } from '../apps/api/src/routes/admin-import.ts';
 import { createAdminUserRoutes } from '../apps/api/src/routes/admin-users.ts';
 import { checkAdminProducts } from './admin-products-checks.ts';
+import { checkGalleryCleanup } from './gallery-cleanup-checks.ts';
+import { checkProductRemovalProof } from './product-removal-proof-checks.ts';
+import { checkProductCleanup } from './product-cleanup-checks.ts';
+import { checkDeletionFailures } from './deletion-failure-checks.ts';
 import { createAdminImageRoutes } from '../apps/api/src/routes/admin-images.ts';
 import { publicImageUrl } from '../apps/api/src/services/image-url.ts';
 import api from '../apps/api/src/index.ts';
@@ -110,8 +114,12 @@ export default {
       const sessionBody = await sessionResponse.json() as { csrfToken: string; user: { id: string } };
       assert(sessionResponse.status === 200 && sessionBody.user.id === 'a' && sessionBody.csrfToken === await csrfSecret(sessionToken));
       let stored = 0;
-      const bucket = { put: async () => { stored++; } } as unknown as R2Bucket;
-      const imageBindings = { ...bindings, IMAGES: bucket, IMAGE_PUBLIC_BASE_URL: 'https://images.example.test/products/' };
+      const bucket = { put: async (key: string, _bytes: unknown, options: R2PutOptions) => {
+        const reserved = await db.prepare("SELECT state FROM managed_uploads WHERE bucket_id = ? AND object_key = ?").bind('test-bucket', key).first<{ state: string }>();
+        assert(reserved?.state === 'reserved' && options.onlyIf instanceof Headers && options.onlyIf.get('If-None-Match') === '*');
+        stored++; return {};
+      } } as unknown as R2Bucket;
+      const imageBindings = { ...bindings, IMAGES: bucket, IMAGE_PUBLIC_BASE_URL: 'https://images.example.test/products/', IMAGE_BUCKET_ID: 'test-bucket' };
       const images = createAdminImageRoutes({ clock: () => now });
       const imageHeaders = { ...sessionHeaders, Origin: bindings.ADMIN_ORIGIN, 'X-CSRF-Token': sessionBody.csrfToken, 'Content-Type': 'image/png' };
       const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -124,6 +132,11 @@ export default {
       const uploaded = await imageRequest(imageHeaders, png);
       const uploadedBody = await uploaded.json() as { url: string };
       assert(uploaded.status === 201 && stored === 1 && publicImageUrl(uploadedBody.url, imageBindings.IMAGE_PUBLIC_BASE_URL) === uploadedBody.url);
+      assert((await db.prepare('SELECT state FROM managed_uploads WHERE source_url = ?').bind(uploadedBody.url).first<{ state: string }>())?.state === 'ready');
+      const failedBucket = { put: async () => null } as unknown as R2Bucket;
+      const failedUpload = await images.request('https://api.example.test/', { method: 'POST', headers: imageHeaders, body: png }, { ...imageBindings, IMAGES: failedBucket });
+      assert(failedUpload.status === 409);
+      assert((await db.prepare("SELECT COUNT(*) AS count FROM managed_uploads WHERE bucket_id = 'test-bucket' AND state = 'reserved'").first<{ count: number }>())?.count === 1);
       assert(!publicImageUrl('https://images.example.test.evil/products/a', imageBindings.IMAGE_PUBLIC_BASE_URL));
       assert(!publicImageUrl('http://127.0.0.1:8787/api/images/a', 'http://127.0.0.1:8787/api/images/'));
       let reads = 0;
@@ -133,6 +146,10 @@ export default {
       assert((await api.request(`http://localhost:4200${imagePath}`, {}, localBindings)).status === 404 && reads === 1);
       assert((await api.request(`http://localhost:4201${imagePath}`, {}, localBindings)).status === 404 && reads === 1);
       await checkAdminProducts(db, sessionToken, sessionBody.csrfToken, now);
+      await checkGalleryCleanup(db, sessionToken, sessionBody.csrfToken, now);
+      await checkProductRemovalProof(db, now);
+      await checkProductCleanup(db, sessionToken, sessionBody.csrfToken, now);
+      await checkDeletionFailures(db, sessionToken, sessionBody.csrfToken, now);
       await db.prepare("UPDATE admin_users SET is_enabled = 0 WHERE id = 'a'").run();
       assert((await request('/session', { headers: sessionHeaders })).status === 401);
       await db.prepare("UPDATE admin_users SET is_enabled = 1 WHERE id = 'a'").run();
