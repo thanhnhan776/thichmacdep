@@ -168,7 +168,7 @@ test('synthetic admin import and reimport update raw SSR without a rebuild', { t
       compatibility_date: '2026-11-01',
       d1_databases: [{ binding: 'DB', database_name: 'thichmacdep-local', database_id: '00000000-0000-0000-0000-000000000000', migrations_dir: join(root, 'drizzle/migrations') }],
       r2_buckets: [{ binding: 'IMAGES', bucket_name: 'thichmacdep-local' }],
-      vars: { GOOGLE_CLIENT_ID: 'synthetic-client', ADMIN_ORIGIN: origin, TEST_PUBLIC_JWK: JSON.stringify(await exportJWK(keys.publicKey)), IMAGE_PUBLIC_BASE_URL: `${base}/api/images/`, IMAGE_ALLOW_LOCAL: 'true' },
+      vars: { GOOGLE_CLIENT_ID: 'synthetic-client', ADMIN_ORIGIN: origin, TEST_PUBLIC_JWK: JSON.stringify(await exportJWK(keys.publicKey)), IMAGE_PUBLIC_BASE_URL: `${base}/api/images/`, IMAGE_ALLOW_LOCAL: 'true', IMAGE_BUCKET_ID: 'thichmacdep-local' },
     }));
     const d1 = (...args) => run([wrangler, 'd1', ...args, '--local', '-c', config, '--persist-to', state]);
     await d1('migrations', 'apply', 'DB');
