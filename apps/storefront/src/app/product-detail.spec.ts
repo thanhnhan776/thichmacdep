@@ -1,9 +1,14 @@
 import { RESPONSE_INIT } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { ActivatedRoute, ActivatedRouteSnapshot, convertToParamMap, provideRouter, RouterStateSnapshot } from '@angular/router';
+import { ActivatedRoute, ActivatedRouteSnapshot, convertToParamMap, provideRouter, Router, RouterStateSnapshot } from '@angular/router';
+import { By } from '@angular/platform-browser';
 import { BehaviorSubject } from 'rxjs';
+import { ANALYTICS_CONFIG } from './analytics-config';
+import type { AnalyticsTransport } from './analytics-transport';
+import { App } from './app';
 import { CatalogApi, ProductDetail as ProductData, StoreSettings } from './catalog-api';
 import { ProductDetail, ProductDetailPageData, resolveProductDetail, sortVariants, variantDimensions, variantLabel } from './product-detail';
+import { STOREFRONT_ANALYTICS_BROWSER, StorefrontAnalytics } from './storefront-analytics';
 import { sortGarmentSizes } from '../../../shared/garment-sizes';
 
 const product: ProductData = {
@@ -46,6 +51,201 @@ describe('product detail resolver', () => {
     expect((await resolve('bad%slug')).status).toBe('not-found');
     expect(response.status).toBe(404);
     expect(api.product).not.toHaveBeenCalled();
+  });
+});
+
+describe('product detail analytics', () => {
+  const productId = 'c88cb72d-db51-4ebb-9a9d-bdfaa459c021';
+  const otherProductId = 'c88cb72d-db51-4ebb-9a9d-bdfaa459c022';
+  const accepted = 'v1:accepted:6908d9be-c759-4d4a-8485-0560dd799251';
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    localStorage.removeItem('storefront-language');
+  });
+
+  function setup(persisted: string | null = accepted) {
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const socialSettings = {
+      ...settings, messengerUrl: 'https://example.test/messenger', instagramUrl: 'https://example.test/instagram',
+      tiktokUrl: 'https://example.test/tiktok', otherContactUrl: 'https://example.test/other',
+    };
+    const api = {
+      product: vi.fn(async (slug: string) => {
+        if (slug === 'missing') return null;
+        if (slug === 'offline') throw new Error('offline');
+        return { ...product, slug, id: slug === 'other' ? otherProductId : productId };
+      }),
+      storeSettings: vi.fn().mockResolvedValue(socialSettings),
+    };
+    const transport = {
+      start: vi.fn<AnalyticsTransport['start']>().mockResolvedValue(true),
+      send: vi.fn<AnalyticsTransport['send']>().mockReturnValue(true),
+      stop: vi.fn<AnalyticsTransport['stop']>(),
+      requiresReload: false,
+    };
+    let revision = 1;
+    const browser = {
+      window: {
+        addEventListener: window.addEventListener.bind(window),
+        crypto: { randomUUID: () => `6908d9be-c759-4d4a-8485-0560dd79925${++revision}` },
+        location: { origin: 'https://thichmacdep.com.vn', reload: vi.fn() },
+        localStorage: { getItem: () => persisted, setItem: (_key: string, value: string) => { persisted = value; } },
+      },
+      createTransport: () => transport,
+    };
+    TestBed.configureTestingModule({
+      imports: [App],
+      providers: [
+        provideRouter([{ path: 'products/:slug', component: ProductDetail, data: { analyticsRoute: 'product' }, resolve: { productDetail: resolveProductDetail } }]),
+        { provide: CatalogApi, useValue: api },
+        { provide: ANALYTICS_CONFIG, useValue: 'G-NTPT0R6Y60' },
+        { provide: STOREFRONT_ANALYTICS_BROWSER, useValue: browser },
+      ],
+    });
+    const router = TestBed.inject(Router);
+    const analytics = TestBed.inject(StorefrontAnalytics);
+    const fixture = TestBed.createComponent(App);
+    async function render() {
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+    }
+    return {
+      analytics,
+      element: fixture.nativeElement as HTMLElement,
+      get detail(): ProductDetail { return fixture.debugElement.query(By.directive(ProductDetail)).componentInstance; },
+      render,
+      async navigate(path = '/products/synthetic') {
+        await router.navigateByUrl(path);
+        await render();
+      },
+      events: () => transport.send.mock.calls.flat().filter(event => event.name !== 'page_view'),
+    };
+  }
+
+  function deferClipboardWrite() {
+    let complete = () => {};
+    const write = new Promise<void>(resolve => { complete = () => resolve(); });
+    vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn(() => write) } });
+    return () => complete();
+  }
+
+  it('counts the rendered product once on opt-in and again only on a new product visit', async () => {
+    const test = setup(null);
+    await test.navigate();
+    expect(test.element.querySelector('h1')?.textContent).toBe(product.name);
+    expect(test.events()).toEqual([]);
+
+    test.analytics.choose('accepted');
+    await test.render();
+    test.detail.selectedVariant.set('v');
+    test.detail.language.set(test.detail.language.current() === 'vi' ? 'en' : 'vi');
+    await test.render();
+    await test.navigate('/products/synthetic?ref=changed#image');
+    expect(test.events()).toEqual([{ name: 'view_item', productId }]);
+
+    await test.navigate('/products/other');
+    await test.navigate();
+    expect(test.events()).toEqual([
+      { name: 'view_item', productId },
+      { name: 'view_item', productId: otherProductId },
+      { name: 'view_item', productId },
+    ]);
+  });
+
+  it.each(['missing', 'offline'])('does not count a failed resolution (%s)', async slug => {
+    const test = setup();
+    await test.navigate(`/products/${slug}`);
+    expect(test.element.querySelector('.message')).not.toBeNull();
+    expect(test.events()).toEqual([]);
+  });
+
+  it('counts a clipboard write only after it succeeds and sends only the stable product ID', async () => {
+    const test = setup();
+    await test.navigate();
+    const complete = deferClipboardWrite();
+
+    const pending = test.detail.copyInquiry();
+    expect(test.events()).toEqual([{ name: 'view_item', productId }]);
+    complete();
+    await pending;
+
+    expect(test.detail.copyStatus()).toBe(test.detail.language.text().copied);
+    expect(test.events()).toEqual([{ name: 'view_item', productId }, { name: 'inquiry_copy', productId }]);
+  });
+
+  it('preserves clipboard failure feedback without sending inquiry intent', async () => {
+    const test = setup();
+    await test.navigate();
+    vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn().mockRejectedValue(new Error('Clipboard denied')) } });
+
+    await test.detail.copyInquiry();
+
+    expect(test.detail.copyStatus()).toBe(test.detail.language.text().copyFailed);
+    expect(test.events()).toEqual([{ name: 'view_item', productId }]);
+  });
+
+  it.each(['initial opt-in', 'withdrawal and re-opt-in', 'return to the same product'])(
+    'does not credit a pending clipboard write across %s', async change => {
+      const test = setup(change === 'initial opt-in' ? null : accepted);
+      await test.navigate();
+      const complete = deferClipboardWrite();
+      const pending = test.detail.copyInquiry();
+
+      if (change === 'return to the same product') {
+        await test.navigate('/products/other');
+        await test.navigate();
+      } else {
+        if (change === 'withdrawal and re-opt-in') test.analytics.choose('declined');
+        test.analytics.choose('accepted');
+        await test.render();
+      }
+      expect(test.analytics.captureProductVisit(productId)).not.toBeNull();
+      complete();
+      await pending;
+
+      expect(test.detail.copyStatus()).toBe(test.detail.language.text().copied);
+      expect(test.events().map(event => event.name)).not.toContain('inquiry_copy');
+    },
+  );
+
+  it('counts only the fixed chat and TikTok CTAs without cancelling navigation', async () => {
+    const test = setup();
+    await test.navigate();
+    const activate = (link: HTMLAnchorElement) => {
+      const click = new MouseEvent('click', { bubbles: true, cancelable: true });
+      let prevented: boolean | undefined;
+      // Observe Angular's handler before suppressing real navigation from the test.
+      link.addEventListener('click', event => {
+        prevented = event.defaultPrevented;
+        event.preventDefault();
+      }, { once: true });
+      link.dispatchEvent(click);
+      expect(prevented).toBe(false);
+    };
+    const chat = Array.from(test.element.querySelectorAll<HTMLAnchorElement>('.chat-actions a'));
+    const contacts = Array.from(test.element.querySelectorAll<HTMLAnchorElement>('.contact-actions a'));
+    expect(chat.map(link => link.target)).toEqual(['_blank', '_blank', '_blank']);
+    expect(chat.map(link => link.href.split('?')[0])).toEqual([
+      'https://m.me/thichmacdep3007', 'https://ig.me/m/thich_mac_dep_vn', 'https://www.tiktok.com/@thich_mac_dep_vn',
+    ]);
+    expect(contacts.map(link => link.href)).toEqual([
+      'https://example.test/contact', 'https://example.test/instagram', 'https://example.test/messenger',
+      'https://example.test/tiktok', 'https://example.test/other',
+    ]);
+    for (const link of contacts) activate(link);
+    expect(test.events()).toEqual([{ name: 'view_item', productId }]);
+
+    for (const link of chat) activate(link);
+
+    expect(test.events()).toEqual([
+      { name: 'view_item', productId },
+      { name: 'outbound_chat', productId, chatChannel: 'messenger' },
+      { name: 'outbound_chat', productId, chatChannel: 'instagram' },
+      { name: 'tiktok_profile_click', productId },
+    ]);
   });
 });
 

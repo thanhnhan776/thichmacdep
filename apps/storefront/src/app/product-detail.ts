@@ -1,8 +1,10 @@
-import { ChangeDetectionStrategy, Component, computed, inject, linkedSignal, RESPONSE_INIT } from '@angular/core';
+import { afterRenderEffect, ChangeDetectionStrategy, Component, computed, inject, linkedSignal, RESPONSE_INIT, untracked } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, ResolveFn, RouterLink } from '@angular/router';
 import { CatalogApi, ProductDetail as ProductDetailData, slugSegment, StoreSettings } from './catalog-api';
 import { LanguageService } from './language';
+import type { AnalyticsChatChannel } from './analytics-transport';
+import { StorefrontAnalytics } from './storefront-analytics';
 import { compareGarmentSizes, sortGarmentSizes } from '../../../shared/garment-sizes';
 
 export type ProductDetailPageData =
@@ -96,6 +98,7 @@ function safeLink(value: string | null): string | null {
 })
 export class ProductDetail {
   readonly language = inject(LanguageService);
+  private readonly analytics = inject(StorefrontAnalytics);
   private readonly route = inject(ActivatedRoute);
   private readonly data = toSignal(this.route.data, { initialValue: this.route.snapshot.data });
   readonly detail = computed(() => this.data()['productDetail'] as ProductDetailPageData);
@@ -127,6 +130,20 @@ export class ProductDetail {
       .flatMap(([label, value]) => { const url = safeLink(value); return url ? [{ label, url }] : []; });
   });
 
+  constructor() {
+    afterRenderEffect({
+      write: () => {
+        const productId = this.identity();
+        const visit = this.analytics.productVisit();
+        if (!productId || !visit) return;
+        // The controller owns deduplication; match the visit to the product actually rendered here.
+        untracked(() => {
+          if (this.analytics.captureProductVisit(productId) === visit) this.analytics.trackProductView(visit);
+        });
+      },
+    });
+  }
+
   imageFailed(url: string): void { this.failedImages.update(images => [...images, url]); }
 
   inquiryText(): string {
@@ -141,13 +158,31 @@ export class ProductDetail {
     return `https://m.me/thichmacdep3007?text=${encodeURIComponent(this.inquiryText())}`;
   }
 
+  trackChat(channel: AnalyticsChatChannel): void {
+    const productId = this.identity();
+    const visit = productId ? this.analytics.captureProductVisit(productId) : null;
+    if (visit) this.analytics.trackOutboundChat(visit, channel);
+  }
+
+  trackTikTokProfileClick(): void {
+    const productId = this.identity();
+    const visit = productId ? this.analytics.captureProductVisit(productId) : null;
+    if (visit) this.analytics.trackTikTokProfileClick(visit);
+  }
+
   async copyInquiry(): Promise<void> {
     const product = this.product();
     if (!product) return;
     const text = this.inquiryText();
+    const visit = this.analytics.captureProductVisit(product.id);
     try {
       await navigator.clipboard.writeText(text);
-      if (this.identity() === product.id) this.copyStatus.set(this.language.text().copied);
-    } catch { if (this.identity() === product.id) this.copyStatus.set(this.language.text().copyFailed); }
+    } catch {
+      if (this.identity() === product.id) this.copyStatus.set(this.language.text().copyFailed);
+      return;
+    }
+    if (this.identity() !== product.id) return;
+    this.copyStatus.set(this.language.text().copied);
+    if (visit) this.analytics.trackInquiryCopy(visit);
   }
 }

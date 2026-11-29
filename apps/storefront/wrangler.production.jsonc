@@ -7,6 +7,9 @@
   "workers_dev": true,
   "vars": {
     "SITE_ORIGIN": "https://thichmacdep.com.vn",
+    // Production visitors still need to opt in before the tag loads.
+    "GA4_ENABLED": true,
+    "GA4_MEASUREMENT_ID": "G-NTPT0R6Y60",
   },
   "services": [{ "binding": "API", "service": "thichmacdep-api" }],
   "ratelimits": [

@@ -2,11 +2,89 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+const productionOrigin = 'https://thichmacdep.com.vn';
+const measurementId = 'G-NTPT0R6Y60';
+
+function analyticsState(html) {
+  const state = html.match(/<script\b(?=[^>]*\bid="ng-state")[^>]*>([\s\S]*?)<\/script>/i)?.[1];
+  assert.ok(state, 'SSR HTML must contain Angular transfer state');
+  return JSON.parse(state)['storefront-analytics'];
+}
+
+async function renderAnalyticsFixture({ origin = productionOrigin, config, query = '', headers, status = 200 } = {}) {
+  const { default: storefront } = await import('../apps/storefront/dist/storefront/server/server.mjs');
+  const response = await storefront.fetch(new Request(`${origin}/${query}`, { headers }), {
+    ASSETS: { fetch: () => Promise.resolve(new Response(null, { status: 404 })) },
+    API: { fetch: (request) => {
+      switch (new URL(request.url).pathname) {
+        case '/api/categories': return Promise.resolve(Response.json([]));
+        case '/api/products': return Promise.resolve(Response.json({ items: [], total: 0, page: 1, pageSize: 12 }));
+        default: return Promise.resolve(new Response(null, { status: 404 }));
+      }
+    } },
+    SITE_ORIGIN: productionOrigin,
+    GA4_MEASUREMENT_ID: measurementId,
+    ...config,
+  });
+  assert.equal(response.status, status);
+  assert.match(response.headers.get('content-type') ?? '', /text\/html/i);
+  const html = await response.text();
+  assert.doesNotMatch(html, /googletagmanager\.com|google-analytics\.com/i);
+  return { config: analyticsState(html), cacheControl: response.headers.get('cache-control'), html };
+}
+
+test('GA4 requires an explicit boolean production switch; Measurement ID or query alone cannot enable it', async () => {
+  const workerConfig = await readFile(new URL('../apps/storefront/wrangler.production.jsonc', import.meta.url), 'utf8');
+  assert.match(workerConfig, /"GA4_ENABLED"\s*:\s*(?:true|false)\b/);
+  assert.equal((await renderAnalyticsFixture()).config, null);
+  assert.equal((await renderAnalyticsFixture({ query: '?GA4_ENABLED=true', status: 400 })).config, null);
+});
+
+test('explicit production GA4 from an isolated fixture is transferred in non-cacheable HTML', async () => {
+  const enabled = await renderAnalyticsFixture({ config: { GA4_ENABLED: true } });
+  assert.equal(enabled.config, measurementId);
+  assert.match(enabled.cacheControl ?? '', /\bno-store\b/);
+  assert.match(enabled.html, /<title>Thích Mặc Đẹp \| Home<\/title>/);
+
+  const disabled = await renderAnalyticsFixture({ config: { GA4_ENABLED: false } });
+  assert.equal(disabled.config, null, 'a rollback must not reuse enabled request state');
+});
+
+test('GA4 rejects malformed settings and mismatched origins on the canonical host', async () => {
+  const invalidConfigs = [
+    { GA4_ENABLED: 'true' },
+    { GA4_ENABLED: true, GA4_MEASUREMENT_ID: undefined },
+    { GA4_ENABLED: true, GA4_MEASUREMENT_ID: ` ${measurementId}` },
+    { GA4_ENABLED: true, GA4_MEASUREMENT_ID: 'G-0000000000' },
+    { GA4_ENABLED: true, SITE_ORIGIN: undefined },
+    { GA4_ENABLED: true, SITE_ORIGIN: `${productionOrigin}/` },
+    { GA4_ENABLED: true, SITE_ORIGIN: 'https://www.thichmacdep.com.vn' },
+  ];
+  for (const config of invalidConfigs) {
+    assert.equal((await renderAnalyticsFixture({ config })).config, null, JSON.stringify(config));
+  }
+});
+
+test('GA4 rejects local and preview requests even with enabled bindings and forwarded headers', async () => {
+  for (const origin of ['http://127.0.0.1:4200', 'https://thichmacdep.nhanttdev.workers.dev', 'http://thichmacdep.com.vn']) {
+    const result = await renderAnalyticsFixture({
+      origin,
+      config: { GA4_ENABLED: true },
+      headers: {
+        Forwarded: 'proto=https;host=thichmacdep.com.vn',
+        'X-Forwarded-Host': 'thichmacdep.com.vn',
+        'X-Forwarded-Proto': 'https',
+      },
+    });
+    assert.equal(result.config, null, origin);
+  }
+});
 
 async function availablePort() {
   const server = createServer();
@@ -71,6 +149,7 @@ test('local Workers SSR returns product HTML and its browser JavaScript', async 
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type') ?? '', /text\/html/i);
     const html = await response.text();
+    assert.equal(analyticsState(html), null);
     assert.match(html, /<h1[^>]*>\s*Sample product\s*<\/h1>/i);
     assert.match(html, /This is sample content, not a product available for sale\./);
     const base = html.match(/<base\b[^>]*href=["']([^"']+)["']/i)?.[1] ?? url;

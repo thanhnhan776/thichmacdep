@@ -7,21 +7,49 @@ const messages = {
   en: { language: 'Language', loading: 'Loading…', tikTok: 'TikTok', instagram: 'Instagram', zalo: 'Zalo', messenger: 'Messenger', otherContact: 'Contact', skip: 'Skip to content', menu: 'Main navigation', close: 'Close menu', open: 'Menu', home: 'Home', products: 'All products', categories: 'Categories', catalogue: 'Catalogue', contact: 'Contact', unavailable: 'Store information is currently unavailable.', collection: 'The collection', search: 'Search products', searchPlaceholder: 'Search the collection', searchButton: 'Search', all: 'All', breadcrumb: 'Breadcrumb', productCategories: 'Product categories', productPages: 'Product pages', previous: 'Previous', next: 'Next', page: 'Page', previousPage: 'Previous page', nextPage: 'Next page', results: 'results', showing: 'Showing', of: 'of', noProducts: 'No products on this page', tryOther: 'Try another search or category, or return to an earlier page.', viewAll: 'View all products', invalid: 'Invalid search', checkSearch: 'Please check your search and try again.', categoryMissing: 'Category not found', categoryUnavailable: 'That category is not available.', catalogUnavailable: 'Catalog unavailable', loadError: "We couldn't load the collection. Please try again later.", images: 'Product images', viewImage: 'View image', imageUnavailable: 'Image unavailable', noImagePrefix: 'No image:', priceContact: 'Contact for price', variant: 'Variant', contactStore: 'Contact the store', askStore: 'Ask the store about availability and delivery.', copyInquiry: 'Copy product inquiry', copied: 'Copied product inquiry.', copyFailed: 'Unable to copy. Please contact the store directly.', description: 'Description', productMissing: 'Product not found', browse: 'Browse products', productUnavailable: 'Product unavailable', tryLater: 'Please try again later.', pageMissing: 'Page not found', size: 'Size', switch: 'Chuyển sang tiếng Việt' },
 } as const;
 
+const analyticsMessages = {
+  vi: {
+    settings: 'Cài đặt phân tích',
+    description: 'Bạn có thể cho phép Google Analytics đo lượt xem và tương tác để giúp chúng mình cải thiện cửa hàng. Việc này không bắt buộc.',
+    accept: 'Cho phép phân tích',
+    decline: 'Từ chối phân tích',
+    withdraw: 'Rút lại sự đồng ý',
+    reload: 'Tải lại trang để bật phân tích',
+    on: 'Bạn đã cho phép phân tích.',
+    off: 'Phân tích đang tắt.',
+  },
+  en: {
+    settings: 'Analytics settings',
+    description: 'You can let Google Analytics measure page views and interactions to help us improve the store. This is optional.',
+    accept: 'Allow analytics',
+    decline: 'Decline analytics',
+    withdraw: 'Withdraw consent',
+    reload: 'Reload to enable analytics',
+    on: 'You’ve allowed analytics.',
+    off: 'Analytics is off.',
+  },
+} as const;
+
 @Injectable({ providedIn: 'root' })
 export class LanguageService {
   private readonly document = inject(DOCUMENT);
   readonly current = signal<Language>('vi');
   readonly text = () => messages[this.current()];
+  readonly analyticsText = () => analyticsMessages[this.current()];
   constructor() {
     afterNextRender(() => {
-      const saved = globalThis.localStorage?.getItem('storefront-language');
-      if (saved === 'vi' || saved === 'en') this.set(saved);
+      try {
+        const saved = this.document.defaultView?.localStorage.getItem('storefront-language');
+        if (saved === 'vi' || saved === 'en') this.set(saved);
+      } catch { /* The current language still works without storage. */ }
     });
   }
   set(language: Language): void {
     this.current.set(language);
     this.document.documentElement.lang = language;
-    if (typeof globalThis.localStorage !== 'undefined') globalThis.localStorage.setItem('storefront-language', language);
+    try {
+      this.document.defaultView?.localStorage.setItem('storefront-language', language);
+    } catch { /* Keep the in-memory language when storage is blocked. */ }
   }
   toggle(): void { this.set(this.current() === 'vi' ? 'en' : 'vi'); }
   formatPrice(amount: number, language = this.current()): string {

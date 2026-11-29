@@ -1,0 +1,28 @@
+@if (analytics.available()) {
+  <aside class="consent-strip" [attr.aria-label]="text().settings">
+    <div class="consent-inner">
+      <button #settings class="settings" type="button" (click)="toggle()"
+        [attr.aria-expanded]="open()" aria-controls="storefront-analytics-options">
+        {{ text().settings }}
+      </button>
+      <section id="storefront-analytics-options" [hidden]="!open()">
+        <p>{{ text().description }}</p>
+        @if (analytics.choice(); as choice) {
+          <p>{{ choice === 'accepted' && !analytics.requiresReload() ? text().on : text().off }}</p>
+        }
+        <div class="actions">
+          @if (analytics.choice() !== 'declined') {
+            <button type="button" (click)="choose('declined', settings)">
+              {{ analytics.choice() === 'accepted' ? text().withdraw : text().decline }}
+            </button>
+          }
+          @if (analytics.choice() !== 'accepted') {
+            <button type="button" (click)="choose('accepted', settings)">{{ text().accept }}</button>
+          } @else if (analytics.requiresReload()) {
+            <button type="button" (click)="analytics.reloadToEnable()">{{ text().reload }}</button>
+          }
+        </div>
+      </section>
+    </div>
+  </aside>
+}

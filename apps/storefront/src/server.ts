@@ -1,6 +1,7 @@
 import { AngularAppEngine, createRequestHandler } from '@angular/ssr';
 import { crawlerResponse } from './crawler';
 import { checkApiRateLimit, type RateLimitEnv } from './api-rate-limit';
+import { resolveAnalyticsConfig } from './app/analytics-config';
 
 const angularApp = new AngularAppEngine();
 
@@ -11,11 +12,13 @@ interface WorkerEnv extends RateLimitEnv {
   ASSETS: { fetch(request: Request): Promise<Response> };
   API: { fetch(request: Request): Promise<Response> };
   SITE_ORIGIN?: string;
+  GA4_ENABLED?: unknown;
+  GA4_MEASUREMENT_ID?: unknown;
 }
 
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
-    const pathname = new URL(request.url).pathname;
+    const { pathname, origin } = new URL(request.url);
     if (pathname === '/api' || pathname.startsWith('/api/')) {
       return (await checkApiRateLimit(request, env)) ?? env.API.fetch(request);
     }
@@ -31,9 +34,17 @@ export default {
         return asset;
       }
     }
-    return (await angularApp.handle(request, {
+    const analyticsConfig = resolveAnalyticsConfig(origin, env.SITE_ORIGIN, env.GA4_ENABLED, env.GA4_MEASUREMENT_ID);
+    const response = (await angularApp.handle(request, {
+      analyticsConfig,
       catalogFetch: (catalogRequest: Request) => env.API.fetch(catalogRequest),
       siteOrigin: env.SITE_ORIGIN,
     })) ?? new Response('Not Found', { status: 404 });
+    if (analyticsConfig === null || !/\btext\/html\b/i.test(response.headers.get('content-type') ?? '')) return response;
+
+    // Never cache an enabled bootstrap document across a production rollback.
+    const headers = new Headers(response.headers);
+    headers.set('Cache-Control', 'private, no-store');
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
   },
 };
