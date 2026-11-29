@@ -36,25 +36,50 @@
 </main>
 <footer class="footer">
   <div class="footer-inner">
-    <div><a class="wordmark footer-brand" routerLink="/" aria-label="Thích Mặc Đẹp"><img src="/tmd-logo-cropped.png" alt="Thích Mặc Đẹp"></a></div>
-    <div>
-      <h2>{{ language.text().catalogue }}</h2>
-      <ul>
-        <li><a routerLink="/products">{{ language.text().products }}</a></li>
-        @for (category of categories(); track category.id) {
-          <li><a routerLink="/products" [queryParams]="{category: category.slug}">{{ category.name }}</a></li>
-        }
-      </ul>
+    <div class="footer-intro">
+      <a class="wordmark footer-brand" routerLink="/"><img src="/tmd-logo-transparent.png" alt="Thích Mặc Đẹp"></a>
+      <p>{{ footerCopy().intro }}</p>
     </div>
-    @if (contacts().length) {
-      <div>
-          <h2>{{ language.text().contact }}</h2>
-        <ul>
-          @for (contact of contacts(); track contact.label) {
-            <li><a [href]="contact.url" target="_blank" rel="noopener noreferrer">{{ contact.label }}</a></li>
+    <nav aria-labelledby="footer-catalogue-heading">
+      <h2 id="footer-catalogue-heading">{{ language.text().catalogue }}</h2>
+      <a class="footer-all-products" routerLink="/products">{{ language.text().products }} <span aria-hidden="true">→</span></a>
+      @if (categories().length) {
+        <ul class="footer-categories">
+          @for (category of categories(); track category.id) {
+            <li><a routerLink="/products" [queryParams]="{category: category.slug}">{{ category.name }}</a></li>
           }
         </ul>
-      </div>
-    }
+      }
+    </nav>
+    <nav aria-labelledby="footer-connect-heading">
+      <h2 id="footer-connect-heading">{{ footerCopy().connect }}</h2>
+      <ul class="footer-profiles">
+        @for (profile of footerProfiles(); track profile.key) {
+          <li>
+            <a [href]="profile.url" target="_blank" rel="noopener noreferrer">
+              @switch (profile.key) {
+                @case ('facebook') {
+                  <svg class="footer-social-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M22 12a10 10 0 1 0-11.56 9.88v-6.99H7.9V12h2.54V9.8c0-2.5 1.49-3.88 3.77-3.88 1.09 0 2.23.2 2.23.2v2.46h-1.26c-1.24 0-1.63.77-1.63 1.56V12h2.77l-.44 2.89h-2.33v6.99A10 10 0 0 0 22 12Z"/></svg>
+                }
+                @case ('instagram') {
+                  <svg class="footer-social-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" fill="currentColor" stroke="none"/></svg>
+                }
+                @case ('tiktok') {
+                  <svg class="footer-social-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 2h3a5 5 0 0 0 3.5 4.8v3.1a8 8 0 0 1-3.5-1.3v6.3a6 6 0 1 1-5.2-5.9v3.1a3 3 0 1 0 2.2 2.9V2Z"/></svg>
+                }
+              }
+              {{ profile.label }} <span aria-hidden="true">↗</span>
+            </a>
+          </li>
+        }
+      </ul>
+      <a class="footer-message" [href]="footerMessengerUrl()" target="_blank" rel="noopener noreferrer">
+        <svg class="footer-social-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.48 2 2 6.14 2 11.25c0 2.91 1.45 5.51 3.72 7.2V22l3.4-1.87c.91.25 1.88.38 2.88.38 5.52 0 10-4.14 10-9.26S17.52 2 12 2Zm1 12.46-2.55-2.72-4.97 2.72 5.47-5.81 2.61 2.72 4.91-2.72L13 14.46Z"/></svg>
+        {{ footerCopy().message }} <span aria-hidden="true">↗</span>
+      </a>
+    </nav>
+  </div>
+  <div class="footer-meta">
+    <small>© {{ copyrightYear }} Thích Mặc Đẹp</small>
   </div>
 </footer>
