@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mapMisaProducts } from '../apps/api/src/services/xlsx-rows.ts';
-import { planMisaCategoryAssignment, planMisaCategories, planMisaReconciliation } from '../apps/api/src/services/misa-reconcile.ts';
+import { applyMisaReconciliation, MisaApplyLimitError, planMisaCategoryAssignment, planMisaCategories, planMisaReconciliation } from '../apps/api/src/services/misa-reconcile.ts';
 
 const record = (row, code, parentCode = '', changes = {}) => ({
   row, code, parentCode, name: changes.name ?? 'Synthetic item',
@@ -99,4 +99,13 @@ test('category relationship plan explicitly replaces links only under approved i
     ownershipNote: 'Existing product-category links have no ownership provenance; Misa apply replaces links for imported products only.',
   });
   assert.equal(planMisaCategoryAssignment(null).categoryId, null);
+});
+
+test('apply rejects oversized Misa batches before touching the database', async () => {
+  const products = mapMisaProducts(Array.from({ length: 101 }, (_, index) =>
+    record(index + 3, `LIMIT-${index}`))).products;
+  await assert.rejects(
+    applyMisaReconciliation({ prepare() { throw new Error('database must not be reached'); } }, products, '0'.repeat(64)),
+    MisaApplyLimitError,
+  );
 });

@@ -169,12 +169,16 @@ export async function checkAdminProducts(db: D1Database, token: string, csrf: st
   }
   await db.prepare('INSERT INTO product_images (id, product_id, source_url, position, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?), (?, ?, ?, 0, ?, ?)')
     .bind('trending-safe', stored.id, 'https://images.example.test/product.jpg', '2020', '2020',
-      'trending-unsafe', second.id, 'https://evil.example.test/product.jpg', '2020', '2020').run();
+      'trending-misa', second.id, 'https://images.misa.vn/synthetic-trending.jpg', '2020', '2020').run();
   const thumbnails = await (await request('/trending', { headers })).json() as { products: Array<{ id: string; imageUrl: string | null }>; version: string };
   assert(thumbnails.products.find(item => item.id === stored.id)?.imageUrl === 'https://images.example.test/product.jpg', 'trending returns configured trusted image');
-  assert(thumbnails.products.find(item => item.id === second.id)?.imageUrl === null, 'trending rejects untrusted image');
+  assert(thumbnails.products.find(item => item.id === second.id)?.imageUrl === 'https://images.misa.vn/synthetic-trending.jpg', 'trending exposes validated Misa image');
   const listImages = await (await request('/?search=TRENDING-SECOND', { headers })).json() as { products: Array<{ imageUrl: string | null }> };
-  assert(listImages.products[0]?.imageUrl === null, 'trending and product list apply the same image safety');
+  assert(listImages.products[0]?.imageUrl === 'https://images.misa.vn/synthetic-trending.jpg', 'admin product listing exposes validated Misa image');
+  const publicList = await listProducts(db, { page: 1, pageSize: 10, keyword: secondProduct.sku });
+  assert(publicList.items[0]?.primaryImage?.url === 'https://images.misa.vn/synthetic-trending.jpg', 'storefront listing exposes validated Misa image');
+  const publicDetail = await getProductBySlug(db, secondProduct.slug);
+  assert(publicDetail?.images[0]?.url === 'https://images.misa.vn/synthetic-trending.jpg', 'storefront detail exposes validated Misa image');
   assert((await request(`/trending/${second.id}`, { method: 'DELETE' })).status === 401, 'trending removal requires authentication');
   const unreadRemoval = new Request(`https://api.example.test/trending/${second.id}`, write('DELETE', { version: thumbnails.version }, { 'X-CSRF-Token': '' }));
   assert((await routes.fetch(unreadRemoval, bindings)).status === 403 && !unreadRemoval.bodyUsed, 'removal checks CSRF before reading body');
@@ -187,7 +191,7 @@ export async function checkAdminProducts(db: D1Database, token: string, csrf: st
   assert((await db.prepare('SELECT id FROM products WHERE id = ?').bind(second.id).first()) !== null, 'removal does not delete product');
   assert((await request(`/trending/${second.id}`, write('DELETE', { version: thumbnails.version }))).status === 409, 'repeated stale removal conflicts');
   assert((await request(`/trending/${second.id}`, write('DELETE', { version: removed.version }))).status === 404, 'nonmember removal returns not found');
-  await db.prepare("DELETE FROM product_images WHERE id IN ('trending-safe', 'trending-unsafe')").run();
+  await db.prepare("DELETE FROM product_images WHERE id IN ('trending-safe', 'trending-misa')").run();
   await db.prepare("DELETE FROM products WHERE id IN ('admin-trending-hidden', 'admin-trending-inactive', 'admin-trending-featured', ?)").bind(second.id).run();
   await db.prepare("DELETE FROM categories WHERE id = 'admin-trending-test'").run();
   await db.prepare(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 501)

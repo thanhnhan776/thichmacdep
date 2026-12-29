@@ -22,4 +22,10 @@
       "bucket_name": "thichmacdep-local",
     },
   ],
+  "observability": {
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true
+    }
+  }
 }

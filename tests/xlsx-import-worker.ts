@@ -155,6 +155,45 @@ async function testMisaReconciliation(db: D1Database) {
   await db.prepare('INSERT INTO product_category (product_id, category_id) VALUES (?, ?)')
     .bind(productId, priorCategoryId).run();
 
+  // The prior XLSX test leaves an intentionally synthetic managed-looking key.
+  // Clear that fixture-only value so cleanup proof creation sees an unambiguous catalog.
+  await db.prepare("UPDATE product_images SET r2_key = NULL WHERE r2_key = 'keep'").run();
+  const retiredOwnerId = crypto.randomUUID();
+  const retiredKey = `${crypto.randomUUID()}.jpg`;
+  const retiredUrl = `https://managed.example.test/${retiredKey}`;
+  const retiredImageId = crypto.randomUUID();
+  const retiredOperationId = crypto.randomUUID();
+  await db.prepare(`INSERT INTO products (id, slug, name, created_at, updated_at)
+    VALUES (?, ?, 'Synthetic managed image owner', 'now', 'now')`)
+    .bind(retiredOwnerId, `misa-retired-owner-${suffix}`).run();
+  await db.prepare(`INSERT INTO managed_uploads (bucket_id, object_key, source_url, state, created_at)
+    VALUES ('misa-regression-bucket', ?, ?, 'reserved', 'now')`).bind(retiredKey, retiredUrl).run();
+  await db.prepare("UPDATE managed_uploads SET state = 'ready' WHERE bucket_id = 'misa-regression-bucket' AND object_key = ?")
+    .bind(retiredKey).run();
+  await db.prepare(`INSERT INTO product_images
+    (id, product_id, source_url, r2_key, position, created_at, updated_at)
+    VALUES (?, ?, ?, ?, 0, 'now', 'now')`)
+    .bind(retiredImageId, retiredOwnerId, retiredUrl, retiredKey).run();
+  await db.batch([
+    db.prepare('INSERT INTO image_cleanup_operations (id, product_id, image_id, created_at) VALUES (?, ?, ?, ?)')
+      .bind(retiredOperationId, retiredOwnerId, retiredImageId, 'now'),
+    db.prepare('INSERT INTO gallery_removal_requests (operation_id, bucket_id) VALUES (?, ?)')
+      .bind(retiredOperationId, 'misa-regression-bucket'),
+    db.prepare('DELETE FROM product_images WHERE id = ?').bind(retiredImageId),
+  ]);
+  const retiredSetup = await db.prepare(`SELECT u.state, u.owner_product_id AS ownerProductId,
+    p.open AS proofOpen, p.source_url AS proofUrl, p.r2_key AS proofKey,
+    r.bucket_id AS requestBucket, i.state AS intentState
+    FROM managed_uploads u
+    LEFT JOIN gallery_removal_proofs p ON p.operation_id = ?
+    LEFT JOIN gallery_removal_requests r ON r.operation_id = ?
+    LEFT JOIN image_cleanup_intents i ON i.operation_id = ?
+    WHERE u.bucket_id = 'misa-regression-bucket' AND u.object_key = ?`)
+    .bind(retiredOperationId, retiredOperationId, retiredOperationId, retiredKey)
+    .first<{ state: string; ownerProductId: string | null; proofOpen: number | null; proofUrl: string | null; proofKey: string | null; requestBucket: string | null; intentState: string | null }>();
+  check(retiredSetup?.state === 'retired',
+    `Misa regression setup did not retire a managed upload: ${JSON.stringify(retiredSetup)}`);
+
   const parent = Array(29).fill(null);
   Object.assign(parent, { 0: parentCode, 6: 'Misa authoritative name', 7: 'NHH000001', 9: 250000, 11: 'THÍCH MẶC ĐẸP', 28: 'https://images.misa.vn/synthetic.jpg' });
   const child = Array(29).fill(null);
@@ -174,6 +213,23 @@ async function testMisaReconciliation(db: D1Database) {
     JSON.stringify(previewCategory.incoming) === JSON.stringify(['Áo khoác']),
   'Misa category preview did not report the incoming relationship change');
   const snapshot = await misaCatalogSnapshot(db, mapped.products);
+  const lockRunId = crypto.randomUUID();
+  await db.prepare("INSERT INTO sync_runs (id, provider, trigger_type, started_at, status) VALUES (?, 'xlsx:kiotviet', 'admin', 'now', 'running')")
+    .bind(lockRunId).run();
+  let sharedLockConflict = false;
+  try { await applyMisaReconciliation(db, mapped.products, snapshot, ['PSDH']); }
+  catch (error) { sharedLockConflict = String(error).includes('Unable to acquire Misa import lock'); }
+  check(sharedLockConflict && !await db.prepare("SELECT id FROM sync_runs WHERE provider = 'xlsx:misa' AND status = 'running'").first(),
+    'Misa apply did not honor the shared catalog lock');
+  await db.prepare("UPDATE sync_runs SET status = 'completed', completed_at = 'now' WHERE id = ?").bind(lockRunId).run();
+  const legacyLockId = crypto.randomUUID();
+  await db.prepare("INSERT INTO sync_runs (id, provider, trigger_type, started_at, status) VALUES (?, 'xlsx:misa', 'admin', 'now', 'running')")
+    .bind(legacyLockId).run();
+  let legacyLockConflict = false;
+  try { await applyMisaReconciliation(db, mapped.products, snapshot, ['PSDH']); }
+  catch (error) { legacyLockConflict = String(error).includes('Unable to acquire Misa import lock'); }
+  check(legacyLockConflict, 'Misa apply did not honor a legacy Misa lock');
+  await db.prepare("UPDATE sync_runs SET status = 'completed', completed_at = 'now' WHERE id = ?").bind(legacyLockId).run();
   const result = await applyMisaReconciliation(db, mapped.products, snapshot, ['PSDH']);
   check(result.created === 0 && result.updated === 1, 'Misa matched update counts');
   check(result.staleCandidates.some(candidate => candidate.productId === staleId && candidate.reason === 'excluded-from-misa'),

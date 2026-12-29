@@ -4,9 +4,10 @@ import { verifyCsrf } from '../services/admin-auth';
 import { validateXlsxInput } from '../services/xlsx-input';
 import { previewXlsxImport } from '../services/xlsx-preview';
 import { applyXlsxImport } from '../services/xlsx-import';
-import { applyMisaReconciliation } from '../services/misa-reconcile';
+import { applyMisaReconciliation, MisaApplyLimitError, MisaImportConflictError, MisaInvalidImageUrlError } from '../services/misa-reconcile';
 import { mapMisaProducts, validateMisaRows, type MisaCell } from '../services/xlsx-rows';
 import { previewMisaReconciliation } from '../services/misa-preview';
+import { logServerError } from '../services/safe-log';
 
 type AdminEnv = { Bindings: AdminAuthBindings; Variables: { admin: { id: string; email: string }; adminToken: string } };
 // Includes a small allowance for the JSON envelope around the 5 MiB row limit.
@@ -87,7 +88,9 @@ export function createAdminImportRoutes(options: TestOptions = {}) {
       try {
         return c.json(await applyMisaReconciliation(c.env.DB, mapped.products, data.catalogSnapshot as string, excludedCodes));
       } catch (error) {
-        if (error instanceof Error && error.message === 'Misa preview stale') {
+        if (error instanceof MisaInvalidImageUrlError) return c.json(invalid, 400);
+        if (error instanceof MisaApplyLimitError) return c.json(invalid, 400);
+        if (error instanceof MisaImportConflictError) {
           return c.json({ error: { code: 'IMPORT_CONFLICT', message: 'Import conflict; preview again or resolve manually' } }, 409);
         }
         throw error;
@@ -105,6 +108,9 @@ export function createAdminImportRoutes(options: TestOptions = {}) {
       throw error;
     }
   });
-  app.onError((_error, c) => c.json({ error: { code: 'INTERNAL_ERROR', message: 'Internal server error' } }, 500));
+  app.onError((error, c) => {
+    logServerError('Unhandled admin import error', error, { method: c.req.method, path: c.req.path });
+    return c.json({ error: { code: 'INTERNAL_ERROR', message: 'Internal server error' } }, 500);
+  });
   return app;
 }

@@ -1,9 +1,35 @@
-import { MISA_CATEGORY_MAPPINGS, normalizeXlsxKey, type MisaProduct } from './xlsx-rows.ts';
+import { MISA_CATEGORY_MAPPINGS, normalizeXlsxKey, type MisaProduct, type MisaVariant } from './xlsx-rows.ts';
 import { allocateSlug } from './slugs.ts';
 import { misaImageUrl } from './image-url.ts';
+import { logServerError } from './safe-log.ts';
 
 export const MISA_PROVIDER = 'xlsx:misa';
 export const LEGACY_KIOTVIET_PROVIDER = 'xlsx:kiotviet';
+
+export class MisaImportConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MisaImportConflictError';
+  }
+}
+
+export class MisaInvalidImageUrlError extends Error {
+  constructor() {
+    super('Invalid Misa image URL');
+    this.name = 'MisaInvalidImageUrlError';
+  }
+}
+
+export class MisaApplyLimitError extends Error {
+  constructor() {
+    super('Misa import exceeds apply limits');
+    this.name = 'MisaApplyLimitError';
+  }
+}
+
+const MAX_MISA_GROUPS = 100;
+const MAX_MISA_ROWS = 400;
+const MAX_MISA_IMAGES = 1000;
 
 function displayMisaBrandName(value: string): string {
   const normalized = value.normalize('NFC').trim();
@@ -71,15 +97,15 @@ export function planMisaCategories(
   const seenCodes = new Set<string>();
   return MISA_CATEGORY_MAPPINGS.map(([code, name]) => {
     const normalizedCode = normalizeXlsxKey(code);
-    if (seenCodes.has(normalizedCode)) throw new Error(`Conflicting Misa category code "${code}"`);
+    if (seenCodes.has(normalizedCode)) throw new MisaImportConflictError(`Conflicting Misa category code "${code}"`);
     seenCodes.add(normalizedCode);
     const matches = existingCategories.filter(category =>
       normalizeXlsxKey(category.name) === normalizeXlsxKey(name));
-    if (matches.length > 1) throw new Error(`Ambiguous existing Misa category name "${name}"`);
+    if (matches.length > 1) throw new MisaImportConflictError(`Ambiguous existing Misa category name "${name}"`);
     const existing = matches[0] ?? null;
     const mapped = existingMappings.filter(mapping => normalizeXlsxKey(mapping.code) === normalizedCode);
     if (mapped.some(mapping => mapping.categoryId !== existing?.id)) {
-      throw new Error(`Conflicting existing Misa category mapping "${code}"`);
+      throw new MisaImportConflictError(`Conflicting existing Misa category mapping "${code}"`);
     }
     return { code, name, existing, id: existing?.id ?? null, slug: existing?.slug ?? null };
   });
@@ -96,6 +122,17 @@ export interface MisaProductDecision {
     existing: ExistingMisaVariant | null;
     preserved: { id: string | null; customName: string | null; description: string | null };
   }>;
+}
+
+function decisionSourceVariants(decision: MisaProductDecision): readonly MisaVariant[] {
+  return decision.source.variants.length
+    ? decision.source.variants
+    : [{
+      row: decision.source.parent.row,
+      sku: decision.source.parent.code,
+      name: decision.source.parent.name,
+      size: null,
+    }];
 }
 
 export interface MisaStaleCandidate {
@@ -127,9 +164,9 @@ export function planMisaReconciliation(
     const identity = normalizeXlsxKey(source.key);
     const existing = productIndex.get(identity) ?? null;
     if (existing?.sourceOwned === false && normalizeXlsxKey(existing.sku ?? '') === identity) {
-      throw new Error('Misa SKU matches an unowned product');
+      throw new MisaImportConflictError('Misa SKU matches an unowned product');
     }
-    if (existing && matchedIds.has(existing.id)) throw new Error('Ambiguous Misa product identity');
+    if (existing && matchedIds.has(existing.id)) throw new MisaImportConflictError('Ambiguous Misa product identity');
     if (existing) matchedIds.add(existing.id);
     decisions.push({
       source,
@@ -153,7 +190,7 @@ export function planMisaReconciliation(
         row: source.parent.row, sku: source.parent.code, name: source.parent.name, size: null,
       }]).map(variant => {
         const match = variantIndex.get(normalizeXlsxKey(variant.sku)) ?? null;
-        if (match && (!existing || match.productId !== existing.id)) throw new Error('Misa variant maps to a different product');
+        if (match && (!existing || match.productId !== existing.id)) throw new MisaImportConflictError('Misa variant maps to a different product');
         return {
           sourceSku: variant.sku,
           existing: match,
@@ -175,7 +212,7 @@ export function planMisaReconciliation(
       };
     });
   // Duplicate incoming identity must never choose one row or existing entity.
-  if (incomingKeys.size !== incoming.length) throw new Error('Duplicate Misa product identity');
+  if (incomingKeys.size !== incoming.length) throw new MisaImportConflictError('Duplicate Misa product identity');
   return { products: decisions, staleCandidates };
 }
 
@@ -192,7 +229,7 @@ function uniqueIndex<T extends { id: string }>(
       const key = normalizeXlsxKey(raw);
       if (!relevantKeys.has(key)) continue;
       const prior = result.get(key);
-       if (prior && prior.id !== row.id) throw new Error(`Ambiguous Misa ${kind} identity`);
+       if (prior && prior.id !== row.id) throw new MisaImportConflictError(`Ambiguous Misa ${kind} identity`);
       result.set(key, row);
     }
   }
@@ -316,23 +353,66 @@ export async function applyMisaReconciliation(
   expectedSnapshot: string,
   excludedCodes: readonly string[] = [],
 ): Promise<MisaApplyResult> {
+  const rowCount = incoming.reduce((total, product) => total + 1 + product.variants.length, 0);
+  const imageCount = new Set(incoming.flatMap(product => product.imageUrls.map(url => url.trim()))).size;
+  if (incoming.length > MAX_MISA_GROUPS || rowCount > MAX_MISA_ROWS || imageCount > MAX_MISA_IMAGES) {
+    throw new MisaApplyLimitError();
+  }
+  const validatedImages = new Map<string, string[]>();
+  for (const product of incoming) {
+    validatedImages.set(normalizeXlsxKey(product.key), [...new Set(product.imageUrls.map(value => {
+      const valid = misaImageUrl(value);
+      if (!valid) throw new MisaInvalidImageUrlError();
+      return valid;
+    }))]);
+  }
   if (!/^[a-f0-9]{64}$/.test(expectedSnapshot) || await misaCatalogSnapshot(db, incoming) !== expectedSnapshot) {
-    throw new Error('Misa preview stale');
+    throw new MisaImportConflictError('Misa preview stale');
   }
   const state = await loadMisaCatalogState(db);
   const plan = planMisaReconciliation(incoming, state.products, state.variants, excludedCodes);
   const categoryPlan = planMisaCategories(state.categories, state.categoryMappings);
+  const [mappingResult, ownershipResult] = await Promise.all([
+    db.prepare('SELECT sku, product_id AS productId, variant_id AS variantId FROM xlsx_variant_mappings')
+      .all<{ sku: string; productId: string; variantId: string }>(),
+    db.prepare(`SELECT product_id AS productId, source_url AS sourceUrl, image_id AS imageId, created_by_xlsx AS createdByXlsx
+      FROM xlsx_product_images`).all<{ productId: string; sourceUrl: string; imageId: string; createdByXlsx: number }>(),
+  ]);
+  const variantMappings = new Map(mappingResult.results.map(row => [row.sku, row]));
+  const imageOwnership = new Map<string, Array<{ sourceUrl: string; imageId: string; createdByXlsx: number }>>();
+  for (const row of ownershipResult.results) {
+    const owned = imageOwnership.get(row.productId) ?? [];
+    owned.push({ sourceUrl: row.sourceUrl, imageId: row.imageId, createdByXlsx: row.createdByXlsx });
+    imageOwnership.set(row.productId, owned);
+  }
+  for (const decision of plan.products) {
+    const variants = decisionSourceVariants(decision);
+    for (const item of decision.variants) {
+      const sourceVariant = variants.find(variant => normalizeXlsxKey(variant.sku) === normalizeXlsxKey(item.sourceSku));
+      if (!sourceVariant) throw new MisaImportConflictError('Misa variant source mismatch');
+      const mapped = variantMappings.get(normalizeXlsxKey(sourceVariant.sku));
+      if (mapped && (!decision.existing || mapped.productId !== decision.existing.id ||
+          !item.existing || mapped.variantId !== item.existing.id)) {
+        throw new MisaImportConflictError('Misa variant maps to a different product');
+      }
+    }
+  }
   const now = new Date().toISOString();
   const runId = crypto.randomUUID();
   try {
     await db.prepare("INSERT INTO sync_runs (id, provider, trigger_type, started_at, status) VALUES (?, ?, 'admin', ?, 'running')")
-      .bind(runId, MISA_PROVIDER, now).run();
+      .bind(runId, LEGACY_KIOTVIET_PROVIDER, now).run();
   } catch {
-    throw new Error('Unable to acquire Misa import lock');
+    throw new MisaImportConflictError('Unable to acquire Misa import lock');
   }
   try {
-    // Recheck after taking the provider lock to avoid applying a stale confirmation.
-    if (await misaCatalogSnapshot(db, incoming) !== expectedSnapshot) throw new Error('Misa preview stale');
+    const legacyLock = await db.prepare("SELECT id FROM sync_runs WHERE provider = ? AND status = 'running' LIMIT 1")
+      .bind(MISA_PROVIDER).first<{ id: string }>();
+    if (legacyLock) throw new MisaImportConflictError('Unable to acquire Misa import lock');
+    // Recheck after taking the shared catalog lock to avoid applying a stale confirmation.
+    if (await misaCatalogSnapshot(db, incoming) !== expectedSnapshot) {
+      throw new MisaImportConflictError('Misa preview stale');
+    }
     const usedSlugs = new Set((await db.prepare('SELECT slug FROM products').all<{ slug: string }>()).results.map(row => row.slug));
     const statements: D1PreparedStatement[] = [];
     const categoryIds = new Map<string, string>();
@@ -358,7 +438,7 @@ export async function applyMisaReconciliation(
     for (const decision of plan.products) {
       const existing = decision.existing;
       const id = existing?.id ?? crypto.randomUUID();
-      if (seenIds.has(id)) throw new Error('Ambiguous Misa product identity');
+      if (seenIds.has(id)) throw new MisaImportConflictError('Ambiguous Misa product identity');
       seenIds.add(id);
       const first = decision.source.parent;
       if (existing) {
@@ -375,16 +455,16 @@ export async function applyMisaReconciliation(
         usedSlugs.add(slug);
         statements.push(db.prepare(`INSERT INTO products (id, sku, slug, name, description, brand_name, price_minor, is_active, last_synced_at, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`)
-          .bind(id, first.code, slug, first.name, first.description || null, first.brand || null, first.price, now, now, now));
+          .bind(id, first.code, slug, first.name, first.description || null, decision.sourceValues.brandName,
+            decision.sourceValues.priceMinor, now, now, now));
         statements.push(db.prepare(`INSERT INTO external_product_mappings (id, provider, external_id, product_id, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?)`).bind(crypto.randomUUID(), MISA_PROVIDER, decision.identity, id, now, now));
       }
+      const variants = decisionSourceVariants(decision);
       for (const item of decision.variants) {
         const variantId = item.existing?.id ?? crypto.randomUUID();
-        const sourceVariant = (decision.source.variants.length ? decision.source.variants : [{
-          row: first.row, sku: first.code, name: first.name, size: null,
-        }]).find(variant => normalizeXlsxKey(variant.sku) === normalizeXlsxKey(item.sourceSku));
-        if (!sourceVariant) throw new Error('Misa variant source mismatch');
+        const sourceVariant = variants.find(variant => normalizeXlsxKey(variant.sku) === normalizeXlsxKey(item.sourceSku));
+        if (!sourceVariant) throw new MisaImportConflictError('Misa variant source mismatch');
         const attributes = sourceVariant.size === null ? null : JSON.stringify({ size: sourceVariant.size });
         if (item.existing) {
           statements.push(db.prepare(`UPDATE product_variants SET sku = ?, name = ?, is_active = 1
@@ -394,9 +474,10 @@ export async function applyMisaReconciliation(
             VALUES (?, ?, ?, ?, ?, ?, 1)`).bind(variantId, id, sourceVariant.sku, sourceVariant.name, attributes, first.price));
         }
         const key = normalizeXlsxKey(sourceVariant.sku);
-        const mapped = await db.prepare('SELECT product_id, variant_id FROM xlsx_variant_mappings WHERE sku = ?').bind(key)
-          .first<{ product_id: string; variant_id: string }>();
-        if (mapped && (mapped.product_id !== id || mapped.variant_id !== variantId)) throw new Error('Misa variant maps to a different product');
+        const mapped = variantMappings.get(key);
+        if (mapped && (mapped.productId !== id || mapped.variantId !== variantId)) {
+          throw new MisaImportConflictError('Misa variant maps to a different product');
+        }
         statements.push(db.prepare(`INSERT INTO xlsx_variant_mappings (sku, product_id, variant_id) VALUES (?, ?, ?)
           ON CONFLICT(sku) DO NOTHING`).bind(key, id, variantId));
       }
@@ -410,17 +491,11 @@ export async function applyMisaReconciliation(
         statements.push(db.prepare('INSERT INTO product_category (product_id, category_id) VALUES (?, ?)')
           .bind(id, assignment.categoryId));
       }
-      const imageUrls = [...new Set(decision.source.imageUrls.map(value => {
-        const valid = misaImageUrl(value);
-        if (!valid) throw new Error('Invalid Misa image URL');
-        return valid;
-      }))];
+      const imageUrls = validatedImages.get(decision.identity) ?? [];
       if (imageUrls.length > 0) {
-        const priorOwned = await db.prepare(`SELECT source_url AS sourceUrl, image_id AS imageId, created_by_xlsx AS createdByXlsx
-          FROM xlsx_product_images WHERE product_id = ?`).bind(id)
-          .all<{ sourceUrl: string; imageId: string; createdByXlsx: number }>();
+        const priorOwned = imageOwnership.get(id) ?? [];
         const desired = new Set(imageUrls);
-        for (const owned of priorOwned.results) {
+        for (const owned of priorOwned) {
           if (desired.has(owned.sourceUrl)) continue;
           statements.push(db.prepare('DELETE FROM xlsx_product_images WHERE product_id = ? AND source_url = ?')
             .bind(id, owned.sourceUrl));
@@ -452,8 +527,15 @@ export async function applyMisaReconciliation(
     await db.batch(statements);
     return { created, updated, staleCandidates: plan.staleCandidates };
   } catch (error) {
-    await db.prepare("UPDATE sync_runs SET status = 'failed', completed_at = ?, failed_count = 1, error_summary = 'Misa import failed' WHERE id = ? AND status = 'running'")
-      .bind(new Date().toISOString(), runId).run();
+    try {
+      const released = await db.prepare("UPDATE sync_runs SET status = 'failed', completed_at = ?, failed_count = 1, error_summary = 'Misa import failed' WHERE id = ? AND status = 'running'")
+        .bind(new Date().toISOString(), runId).run();
+      if (released.meta.changes !== 1) {
+        logServerError('Misa import lock release did not match a running run', new Error('run not updated'), { runId });
+      }
+    } catch (releaseError) {
+      logServerError('Misa import lock release failed', releaseError, { runId });
+    }
     throw error;
   }
 }

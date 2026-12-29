@@ -25,4 +25,10 @@
       "bucket_name": "thichmacdep-r2-prod",
     },
   ],
+  "observability": {
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true
+    }
+  },
 }

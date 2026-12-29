@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { misaImageUrl } from '../apps/api/src/services/image-url.ts';
+import { misaImageUrl, publicImageUrl } from '../apps/api/src/services/image-url.ts';
 
 test('accepts HTTPS image URLs on the Misa registrable domain without fetching', () => {
   assert.equal(misaImageUrl('https://images.misa.vn/products/demo.jpg'), 'https://images.misa.vn/products/demo.jpg');
@@ -35,4 +35,18 @@ test('treats empty Misa image values as absent', () => {
 
 test('allows the browser-normalized default HTTPS port', () => {
   assert.equal(misaImageUrl('https://images.misa.vn:443/demo.jpg'), 'https://images.misa.vn/demo.jpg');
+});
+
+test('public previews accept only validated Misa URLs', () => {
+  const valid = [
+    'https://images.misa.vn/products/demo.jpg',
+    'https://misa.vn/demo.png',
+    'https://eshopappg3.misacdn.net/api/file/files/image.jpg?type=3&dbId=11111111-2222-4333-8444-555555555555&name=aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jpg',
+  ];
+  for (const value of valid) assert.equal(publicImageUrl(value), value);
+  for (const value of [
+    'https://misa.vn.evil.test/demo.jpg',
+    'https://images.misa.vn/demo.jpg?next=https://evil.test',
+    'https://eshopappg3.misacdn.net/image.jpg?type=3&dbId=bad&name=bad.jpg',
+  ]) assert.equal(publicImageUrl(value), null, value);
 });

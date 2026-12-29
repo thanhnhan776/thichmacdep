@@ -50,7 +50,8 @@ export function publicImageUrl(value: string | null, base?: string, allowLocal =
     const configured = imageBaseUrl(base, allowLocal);
     const trustedConfigured = configured && url.origin === configured.origin && url.pathname.startsWith(configured.pathname);
     const trustedImport = url.protocol === 'https:' && !url.port && IMAGE_HOSTS.some(host => host === url.hostname);
-    if (!trustedConfigured && !trustedImport) return null;
+    const trustedMisa = misaImageUrl(value) !== null;
+    if (!trustedConfigured && !trustedImport && !trustedMisa) return null;
     return url.href;
   } catch {
     return null;

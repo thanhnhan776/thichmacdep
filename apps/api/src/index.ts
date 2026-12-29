@@ -5,6 +5,7 @@ import { createAdminImportRoutes } from './routes/admin-import';
 import { createAdminUserRoutes } from './routes/admin-users';
 import { createAdminProductRoutes } from './routes/admin-products';
 import { createAdminImageRoutes, serveLocalImage } from './routes/admin-images';
+import { logServerError } from './services/safe-log';
 
 export type Bindings = {
   DB: D1Database;
@@ -96,6 +97,9 @@ app.get('/api/store-settings', async (context) => {
   return context.json(settings);
 });
 
-app.onError((_error, context) => context.json({ error: { code: 'INTERNAL_ERROR', message: 'Internal server error' } }, 500));
+app.onError((error, context) => {
+  logServerError('Unhandled API error', error, { method: context.req.method, path: context.req.path });
+  return context.json({ error: { code: 'INTERNAL_ERROR', message: 'Internal server error' } }, 500);
+});
 
 export default app;

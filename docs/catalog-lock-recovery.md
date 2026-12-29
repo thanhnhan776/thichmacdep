@@ -1,11 +1,16 @@
 # Catalog lock incident recovery
 
-XLSX applies and admin product/image writes use the unique running
-`sync_runs` row for provider `xlsx:kiotviet` as a lock. An interrupted
-invocation or a failure while recording its outcome can leave that row
-running indefinitely. **Age is not evidence that its owner has stopped.**
-There is no automatic expiry, and deleting or updating a live owner's row
-can allow overlapping writes and corrupt the catalog.
+XLSX applies, Misa applies and admin product/image writes use the unique
+running `sync_runs` row for provider `xlsx:kiotviet` as a shared catalog lock.
+An interrupted invocation or a failure while recording its outcome can leave
+that row running indefinitely. **Age is not evidence that its owner has
+stopped.** There is no automatic expiry, and deleting or updating a live
+owner's row can allow overlapping writes and corrupt the catalog.
+
+Earlier releases used provider `xlsx:misa` for Misa applies. Inspect for
+running rows under both `xlsx:kiotviet` and the legacy `xlsx:misa` provider;
+if either is present, follow the same offline procedure below for that exact
+run.
 
 Recovery is an offline operator procedure, not an API operation:
 
@@ -27,7 +32,7 @@ Recovery is an offline operator procedure, not an API operation:
    UPDATE sync_runs
    SET status = 'failed', completed_at = ?, failed_count = 1,
        error_summary = 'Interrupted catalog write; operator recovery'
-   WHERE id = ? AND provider = 'xlsx:kiotviet' AND status = 'running';
+   WHERE id = ? AND provider IN ('xlsx:kiotviet', 'xlsx:misa') AND status = 'running';
    ```
 
    Supply the current UTC ISO timestamp and the verified run ID. Confirm exactly
