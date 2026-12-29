@@ -84,6 +84,13 @@ export async function previewMisaReconciliation(db: D1Database, rows: readonly (
   }
   const products = plan.products.map(decision => {
     const exists = decision.existing !== null;
+    const currentImages = imageOwnership
+      .filter(image => image.productId === decision.existing?.id)
+      .map(image => image.sourceUrl);
+    const incomingImages = [...new Set(decision.source.imageUrls
+      .map(url => misaImageUrl(url))
+      .filter((url): url is string => url !== null))];
+    const preserveImages = exists && incomingImages.length === 0;
     const fields = [
       field('category', categoryLinks.filter(link => link.productId === decision.existing?.id).map(link =>
         categoryRows.find(category => category.id === link.categoryId)?.name ?? '').filter(Boolean),
@@ -97,8 +104,7 @@ export async function previewMisaReconciliation(db: D1Database, rows: readonly (
       field('slug', decision.preserved.slug, decision.preserved.slug, exists, exists),
       field('customName', decision.preserved.customName, decision.preserved.customName, exists, exists),
       field('shortDescription', decision.preserved.shortDescription, decision.preserved.shortDescription, exists, exists),
-      field('images', imageOwnership.filter(image => image.productId === decision.existing?.id).map(image => image.sourceUrl),
-        [...new Set(decision.source.imageUrls.map(url => misaImageUrl(url)).filter((url): url is string => url !== null))], exists),
+      field('images', currentImages, preserveImages ? currentImages : incomingImages, exists, preserveImages),
     ];
     const variants = decision.variants.map(item => {
       const sourceVariant = (decision.source.variants.length ? decision.source.variants : [{

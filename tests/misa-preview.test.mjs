@@ -108,6 +108,18 @@ test('preview exposes Misa parent and child image URLs against XLSX-owned links'
   assert.deepEqual(images.incoming, ['https://images.misa.vn/parent.jpg', 'https://images.misa.vn/child.jpg']);
 });
 
+test('preview preserves existing images when the Misa product has no image URLs', async () => {
+  const existingImage = 'https://cdn-images.kiotviet.vn/legacy-product.jpg';
+  const result = await previewMisaReconciliation(database([product()], [], [
+    { productId: 'p1', sourceUrl: existingImage },
+  ]), [row('P1', 'Item')]);
+  const images = result.products[0].fields.find(value => value.field === 'images');
+  assert.equal(images.status, 'unchanged');
+  assert.equal(images.preserved, true);
+  assert.deepEqual(images.current, [existingImage]);
+  assert.deepEqual(images.incoming, [existingImage]);
+});
+
 test('preview sees unowned SKU identity conflicts instead of proposing an unsafe create', async () => {
   const unowned = product({ id: 'unowned', sku: 'P1', mappingCode: null, sourceOwned: false });
   const result = await previewMisaReconciliation(database([unowned]), [row('P1', 'Item')]);

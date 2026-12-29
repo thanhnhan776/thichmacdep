@@ -415,34 +415,36 @@ export async function applyMisaReconciliation(
         if (!valid) throw new Error('Invalid Misa image URL');
         return valid;
       }))];
-      const priorOwned = await db.prepare(`SELECT source_url AS sourceUrl, image_id AS imageId, created_by_xlsx AS createdByXlsx
-        FROM xlsx_product_images WHERE product_id = ?`).bind(id)
-        .all<{ sourceUrl: string; imageId: string; createdByXlsx: number }>();
-      const desired = new Set(imageUrls);
-      for (const owned of priorOwned.results) {
-        if (desired.has(owned.sourceUrl)) continue;
-        statements.push(db.prepare('DELETE FROM xlsx_product_images WHERE product_id = ? AND source_url = ?')
-          .bind(id, owned.sourceUrl));
-        if (owned.createdByXlsx) statements.push(db.prepare(`DELETE FROM product_images WHERE id = ? AND r2_key IS NULL
-          AND NOT EXISTS (SELECT 1 FROM xlsx_product_images WHERE image_id = ?)
-          AND NOT EXISTS (SELECT 1 FROM product_variant_images WHERE image_id = ?)`)
-          .bind(owned.imageId, owned.imageId, owned.imageId));
-      }
-      for (const [position, url] of imageUrls.entries()) {
-        const imageId = crypto.randomUUID();
-        statements.push(db.prepare(`INSERT INTO product_images (id, product_id, source_url, position, created_at, updated_at)
-          SELECT ?, ?, ?, COALESCE((SELECT MAX(position) + 1 FROM product_images WHERE product_id = ?), 0), ?, ?
-          WHERE NOT EXISTS (SELECT 1 FROM product_images WHERE product_id = ? AND source_url = ?)`)
-          .bind(imageId, id, url, id, now, now, id, url));
-        statements.push(db.prepare(`INSERT INTO xlsx_product_images (product_id, source_url, image_id, position, created_by_xlsx)
-          SELECT ?, ?, id, ?, id = ? FROM product_images WHERE product_id = ? AND source_url = ?
-          ORDER BY id = ? DESC, id LIMIT 1 ON CONFLICT(product_id, source_url) DO NOTHING`)
-          .bind(id, url, position, imageId, id, url, imageId));
-        statements.push(db.prepare(`UPDATE product_images SET position = ?, updated_at = ?
-          WHERE product_id = ? AND source_url = ?`)
-          .bind(position, now, id, url));
-        statements.push(db.prepare(`UPDATE xlsx_product_images SET position = ?
-          WHERE product_id = ? AND source_url = ?`).bind(position, id, url));
+      if (imageUrls.length > 0) {
+        const priorOwned = await db.prepare(`SELECT source_url AS sourceUrl, image_id AS imageId, created_by_xlsx AS createdByXlsx
+          FROM xlsx_product_images WHERE product_id = ?`).bind(id)
+          .all<{ sourceUrl: string; imageId: string; createdByXlsx: number }>();
+        const desired = new Set(imageUrls);
+        for (const owned of priorOwned.results) {
+          if (desired.has(owned.sourceUrl)) continue;
+          statements.push(db.prepare('DELETE FROM xlsx_product_images WHERE product_id = ? AND source_url = ?')
+            .bind(id, owned.sourceUrl));
+          if (owned.createdByXlsx) statements.push(db.prepare(`DELETE FROM product_images WHERE id = ? AND r2_key IS NULL
+            AND NOT EXISTS (SELECT 1 FROM xlsx_product_images WHERE image_id = ?)
+            AND NOT EXISTS (SELECT 1 FROM product_variant_images WHERE image_id = ?)`)
+            .bind(owned.imageId, owned.imageId, owned.imageId));
+        }
+        for (const [position, url] of imageUrls.entries()) {
+          const imageId = crypto.randomUUID();
+          statements.push(db.prepare(`INSERT INTO product_images (id, product_id, source_url, position, created_at, updated_at)
+            SELECT ?, ?, ?, COALESCE((SELECT MAX(position) + 1 FROM product_images WHERE product_id = ?), 0), ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM product_images WHERE product_id = ? AND source_url = ?)`)
+            .bind(imageId, id, url, id, now, now, id, url));
+          statements.push(db.prepare(`INSERT INTO xlsx_product_images (product_id, source_url, image_id, position, created_by_xlsx)
+            SELECT ?, ?, id, ?, id = ? FROM product_images WHERE product_id = ? AND source_url = ?
+            ORDER BY id = ? DESC, id LIMIT 1 ON CONFLICT(product_id, source_url) DO NOTHING`)
+            .bind(id, url, position, imageId, id, url, imageId));
+          statements.push(db.prepare(`UPDATE product_images SET position = ?, updated_at = ?
+            WHERE product_id = ? AND source_url = ?`)
+            .bind(position, now, id, url));
+          statements.push(db.prepare(`UPDATE xlsx_product_images SET position = ?
+            WHERE product_id = ? AND source_url = ?`).bind(position, id, url));
+        }
       }
     }
     statements.push(db.prepare("UPDATE sync_runs SET status = 'completed', completed_at = ?, created_count = ?, updated_count = ? WHERE id = ? AND status = 'running'")

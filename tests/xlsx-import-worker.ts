@@ -200,6 +200,33 @@ async function testMisaReconciliation(db: D1Database) {
   check(newResult.created === 1 && createdProduct?.price_minor === 360000 && createdVariant?.price_minor === 360000 &&
     createdVariant.attributes_json === '{"size":"M"}',
     'Misa prices were not applied to new product and variant records');
+  const noImageProductId = crypto.randomUUID();
+  const noImageCode = `MISA-NO-IMAGE-${suffix}`;
+  const legacyImageId = crypto.randomUUID();
+  const legacyImageUrl = 'https://cdn-images.kiotviet.vn/legacy-no-misa-image.jpg';
+  await db.prepare(`INSERT INTO products (id, sku, slug, name, price_minor, created_at, updated_at)
+    VALUES (?, ?, ?, 'Legacy image product', 100, 'now', 'now')`)
+    .bind(noImageProductId, noImageCode, `misa-no-image-${suffix}`).run();
+  await db.prepare(`INSERT INTO external_product_mappings
+    (id, provider, external_id, product_id, created_at, updated_at) VALUES (?, 'xlsx:kiotviet', ?, ?, 'now', 'now')`)
+    .bind(crypto.randomUUID(), noImageCode, noImageProductId).run();
+  await db.prepare(`INSERT INTO product_images (id, product_id, source_url, position, created_at, updated_at)
+    VALUES (?, ?, ?, 0, 'now', 'now')`).bind(legacyImageId, noImageProductId, legacyImageUrl).run();
+  await db.prepare(`INSERT INTO xlsx_product_images (product_id, source_url, image_id, position, created_by_xlsx)
+    VALUES (?, ?, ?, 0, 1)`).bind(noImageProductId, legacyImageUrl, legacyImageId).run();
+  const noImageRow = Array(29).fill(null);
+  Object.assign(noImageRow, { 0: noImageCode, 6: 'Legacy image product', 7: 'NHH000001', 9: 250000 });
+  const noImageMapped = mapMisaProducts(validateMisaRows([noImageRow]).records).products;
+  const noImagePreview = await previewMisaReconciliation(db, [noImageRow]);
+  const noImageField = noImagePreview.products.find(item => item.productId === noImageProductId)
+    ?.fields.find(field => field.field === 'images');
+  check(noImageField?.status === 'unchanged' && noImageField.preserved === true,
+    'Misa preview did not mark legacy images as preserved when no Misa image is provided');
+  await applyMisaReconciliation(db, noImageMapped, noImagePreview.catalogSnapshot);
+  check(!!await db.prepare('SELECT 1 FROM product_images WHERE id = ?').bind(legacyImageId).first() &&
+    !!await db.prepare('SELECT 1 FROM xlsx_product_images WHERE product_id = ? AND image_id = ?')
+      .bind(noImageProductId, legacyImageId).first(),
+  'Misa apply removed legacy images when no Misa image is provided');
   // Arrange: prior links have no ownership provenance; confirmed imported-product reconciliation replaces them.
   // Assert: normalized-name category matching preserves stable category identity and slug.
   const categoryLink = await db.prepare(`SELECT c.id, c.name, c.slug FROM product_category pc
@@ -296,10 +323,10 @@ async function testMisaReconciliation(db: D1Database) {
   Object.assign(emptyChild, { 0: childCode, 1: parentCode, 6: 'Misa authoritative name - S', 9: 250000 });
   const emptyMapped = mapMisaProducts(validateMisaRows([emptyParent, emptyChild]).records).products;
   await applyMisaReconciliation(db, emptyMapped, await misaCatalogSnapshot(db, emptyMapped));
-  check(!await db.prepare('SELECT 1 FROM xlsx_product_images WHERE product_id = ? AND source_url LIKE ?')
-    .bind(productId, 'https://images.misa.vn/%').first(), 'empty Misa input retained source-owned image links');
-  check(!await db.prepare('SELECT 1 FROM product_images WHERE product_id = ? AND source_url = ?')
-    .bind(productId, 'https://images.misa.vn/synthetic.jpg').first(), 'empty Misa input retained unreferenced source image');
+  check(!!await db.prepare('SELECT 1 FROM xlsx_product_images WHERE product_id = ? AND source_url LIKE ?')
+    .bind(productId, 'https://images.misa.vn/%').first(), 'empty Misa input removed source-owned image links');
+  check(!!await db.prepare('SELECT 1 FROM product_images WHERE product_id = ? AND source_url = ?')
+    .bind(productId, 'https://images.misa.vn/synthetic.jpg').first(), 'empty Misa input removed existing Misa image');
   check(!!await db.prepare('SELECT 1 FROM product_images WHERE id = ?').bind(assignedOldImageId).first(),
     'empty Misa input removed variant-assigned image');
   check(!!await db.prepare('SELECT 1 FROM products WHERE id = ?').bind(staleId).first(), 'stale record was silently deleted');
