@@ -73,7 +73,7 @@ test('preview marks changed product and variant fields without changing preserve
   const result = await previewMisaReconciliation(database([product({ name: 'Old title', priceMinor: 100 })], [{
     id: 'v1', productId: 'p1', sku: 'P1-S', name: 'Old size', attributesJson: '{"size":"S"}',
     priceMinor: 100, customName: 'Editor size', description: 'Editor variant copy',
-  }]), [row('P1', 'New title'), row('P1-S', 'New size name', 'P1', 125000)]);
+  }]), [row('P1', 'New title'), row('P1-S', 'New title - L', 'P1', 125000)]);
   const item = result.products[0];
   assert.equal(item.status, 'updated');
   assert.equal(item.fields.find(value => value.field === 'name').status, 'updated');
@@ -83,6 +83,10 @@ test('preview marks changed product and variant fields without changing preserve
   assert.equal(productPrice.preserved, true);
   assert.equal(productPrice.incoming, 100);
   assert.equal(item.variants[0].status, 'updated');
+  const variantSize = item.variants[0].fields.find(value => value.field === 'size');
+  assert.equal(variantSize.status, 'unchanged');
+  assert.equal(variantSize.preserved, true);
+  assert.equal(variantSize.incoming, '{"size":"S"}');
   const variantPrice = item.variants[0].fields.find(value => value.field === 'priceMinor');
   assert.equal(variantPrice.status, 'unchanged');
   assert.equal(variantPrice.preserved, true);

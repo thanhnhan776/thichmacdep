@@ -121,8 +121,8 @@ async function testMisaReconciliation(db: D1Database) {
   await db.prepare(`INSERT INTO website_product_settings
     (product_id, seo_title, is_hidden, created_at, updated_at) VALUES (?, 'Website title', 1, 'now', 'now')`).bind(productId).run();
   await db.prepare(`INSERT INTO product_variants
-    (id, product_id, sku, name, custom_name, description, price_minor, is_active)
-    VALUES (?, ?, ?, 'Old variant', 'Editorial size', 'Variant editorial copy', 100, 1)`)
+    (id, product_id, sku, name, custom_name, description, attributes_json, price_minor, is_active)
+    VALUES (?, ?, ?, 'Old variant', 'Editorial size', 'Variant editorial copy', '{"size":"XL"}', 100, 1)`)
     .bind(variantId, productId, childCode).run();
   await db.prepare('INSERT INTO xlsx_variant_mappings (sku, product_id, variant_id) VALUES (?, ?, ?)')
     .bind(childCode.toLowerCase(), productId, variantId).run();
@@ -195,9 +195,10 @@ async function testMisaReconciliation(db: D1Database) {
   const newResult = await applyMisaReconciliation(db, newMapped, newSnapshot);
   const createdProduct = await db.prepare('SELECT id, price_minor FROM products WHERE sku = ?')
     .bind(newParentCode).first<{ id: string; price_minor: number }>();
-  const createdVariant = await db.prepare('SELECT price_minor FROM product_variants WHERE sku = ?')
-    .bind(newChildCode).first<{ price_minor: number }>();
-  check(newResult.created === 1 && createdProduct?.price_minor === 360000 && createdVariant?.price_minor === 360000,
+  const createdVariant = await db.prepare('SELECT price_minor, attributes_json FROM product_variants WHERE sku = ?')
+    .bind(newChildCode).first<{ price_minor: number; attributes_json: string }>();
+  check(newResult.created === 1 && createdProduct?.price_minor === 360000 && createdVariant?.price_minor === 360000 &&
+    createdVariant.attributes_json === '{"size":"M"}',
     'Misa prices were not applied to new product and variant records');
   // Arrange: prior links have no ownership provenance; confirmed imported-product reconciliation replaces them.
   // Assert: normalized-name category matching preserves stable category identity and slug.
@@ -247,10 +248,11 @@ async function testMisaReconciliation(db: D1Database) {
   check(conflictRejected, 'conflicting Misa category mapping was applied');
   await db.prepare(`DELETE FROM external_category_mappings WHERE provider = 'xlsx:misa' AND external_id = 'nhh000001'`)
     .run();
-  const variant = await db.prepare('SELECT id, name, custom_name, description, price_minor FROM product_variants WHERE id = ?')
-    .bind(variantId).first<{ id: string; name: string; custom_name: string; description: string; price_minor: number }>();
+  const variant = await db.prepare('SELECT id, name, custom_name, description, attributes_json, price_minor FROM product_variants WHERE id = ?')
+    .bind(variantId).first<{ id: string; name: string; custom_name: string; description: string; attributes_json: string; price_minor: number }>();
   check(variant?.id === variantId && variant.name === 'Misa authoritative name - S' &&
-    variant.custom_name === 'Editorial size' && variant.description === 'Variant editorial copy' && variant.price_minor === 100,
+    variant.custom_name === 'Editorial size' && variant.description === 'Variant editorial copy' &&
+    variant.attributes_json === '{"size":"XL"}' && variant.price_minor === 100,
   'Misa variant ownership failed');
   const settings = await db.prepare('SELECT seo_title, is_hidden FROM website_product_settings WHERE product_id = ?')
     .bind(productId).first<{ seo_title: string; is_hidden: number }>();

@@ -108,7 +108,9 @@ export async function previewMisaReconciliation(db: D1Database, rows: readonly (
       const variantFields = [
         field('sku', item.existing?.sku ?? null, item.sourceSku, variantExists),
         field('name', item.existing?.name ?? null, sourceVariant?.name ?? '', variantExists),
-        field('size', item.existing?.attributesJson ?? null, sourceVariant?.size == null ? null : JSON.stringify({ size: sourceVariant.size }), variantExists),
+        field('size', item.existing?.attributesJson ?? null,
+          variantExists ? item.existing?.attributesJson ?? null : sourceVariant?.size == null ? null : JSON.stringify({ size: sourceVariant.size }),
+          variantExists, variantExists),
         field('priceMinor', item.existing?.priceMinor ?? null,
           variantExists ? item.existing?.priceMinor ?? null : decision.source.parent.price, variantExists, variantExists),
         field('customName', item.preserved.customName, item.preserved.customName, variantExists, variantExists),

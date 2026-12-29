@@ -387,8 +387,8 @@ export async function applyMisaReconciliation(
         if (!sourceVariant) throw new Error('Misa variant source mismatch');
         const attributes = sourceVariant.size === null ? null : JSON.stringify({ size: sourceVariant.size });
         if (item.existing) {
-          statements.push(db.prepare(`UPDATE product_variants SET sku = ?, name = ?, attributes_json = ?, is_active = 1
-            WHERE id = ? AND product_id = ?`).bind(sourceVariant.sku, sourceVariant.name, attributes, variantId, id));
+          statements.push(db.prepare(`UPDATE product_variants SET sku = ?, name = ?, is_active = 1
+            WHERE id = ? AND product_id = ?`).bind(sourceVariant.sku, sourceVariant.name, variantId, id));
         } else {
           statements.push(db.prepare(`INSERT INTO product_variants (id, product_id, sku, name, attributes_json, price_minor, is_active)
             VALUES (?, ?, ?, ?, ?, ?, 1)`).bind(variantId, id, sourceVariant.sku, sourceVariant.name, attributes, first.price));
