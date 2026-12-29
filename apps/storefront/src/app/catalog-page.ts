@@ -9,11 +9,13 @@ export type CatalogPageData =
   | { status: 'success'; categories: Category[]; category: Category | null; query: ProductQuery; products: ProductPage }
   | { status: 'invalid' | 'not-found' | 'error' };
 
-const CATEGORY_ORDER = ['Áo khoác', 'Quần dài', 'Áo kiểu', 'Sơ mi', 'Áo dài', 'Chân váy', 'Khác'];
+const CATEGORY_ORDER = ['Áo khoác', 'Quần dài', 'Áo kiểu', 'Sơ mi', 'Áo dài', 'Chân váy', 'Đầm', 'Khác'];
 
-function sortCategories(categories: Category[]): Category[] {
+export function sortCategories(categories: Category[]): Category[] {
   const rank = (category: Category) => {
-    const index = CATEGORY_ORDER.indexOf(category.name);
+    const normalizedName = category.name.trim().toLocaleLowerCase('vi');
+    const normalized = normalizedName === 'áo sơ mi' ? 'sơ mi' : normalizedName;
+    const index = CATEGORY_ORDER.findIndex(name => name.toLocaleLowerCase('vi') === normalized);
     return index === -1 ? CATEGORY_ORDER.length : index;
   };
   return [...categories].sort((a, b) => rank(a) - rank(b));

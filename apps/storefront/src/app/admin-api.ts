@@ -1,7 +1,7 @@
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { inject, Injectable } from '@angular/core';
 import { firstValueFrom } from 'rxjs';
-import type { XlsxRowValues } from './xlsx-parser';
+import type { XlsxCell, XlsxRowValues } from './xlsx-parser';
 import type { Category } from './catalog-api';
 
 export interface AdminSession { user: { id: string; email: string }; csrfToken: string }
@@ -15,6 +15,17 @@ export interface ImportPreview {
   skipped: ImportIssue[];
 }
 export interface ImportResult { created: number; updated: number }
+export type MisaChangeStatus = 'added' | 'updated' | 'deleted' | 'unchanged';
+export interface MisaFieldChange { field: string; status: MisaChangeStatus; current: unknown; incoming: unknown; preserved?: boolean }
+export interface MisaPreviewProduct {
+  identity: string; productId: string | null; status: MisaChangeStatus; fields: MisaFieldChange[];
+  variants: Array<{ identity: string; variantId: string | null; status: MisaChangeStatus; fields: MisaFieldChange[] }>;
+}
+export interface MisaPreview {
+  catalogSnapshot: string; counts: Record<MisaChangeStatus, number>; products: MisaPreviewProduct[];
+  staleCandidates: Array<{ productId: string; sku: string | null; reason: string; action: 'manual-review'; status: 'deleted' }>;
+  errors: ImportIssue[]; candidates: ImportIssue[];
+}
 export interface AdminProductInput {
   sku: string | null; slug: string; name: string; customName?: string | null; description: string | null; brandName: string | null;
   priceMinor: number | null; currency: string; isActive: boolean; isTrending: boolean; trendingSortOrder: number;
@@ -44,6 +55,12 @@ export class AdminApi {
   logout(csrf: string): Promise<{ ok: boolean }> { return firstValueFrom(this.http.post<{ ok: boolean }>('/api/admin/auth/logout', {}, this.csrf(csrf))); }
   addAdmin(email: string, csrf: string): Promise<{ ok: boolean }> { return firstValueFrom(this.http.post<{ ok: boolean }>('/api/admin/users', { email }, this.csrf(csrf))); }
   preview(rows: XlsxRowValues[], csrf: string): Promise<ImportPreview> { return firstValueFrom(this.http.post<ImportPreview>('/api/admin/import/preview', { rows }, this.csrf(csrf))); }
+  misaPreview(rows: XlsxCell[][], csrf: string): Promise<MisaPreview> {
+    return firstValueFrom(this.http.post<MisaPreview>('/api/admin/import/misa-preview', { rows }, this.csrf(csrf)));
+  }
+  misaApply(rows: XlsxCell[][], preview: MisaPreview, csrf: string): Promise<ImportResult> {
+    return firstValueFrom(this.http.post<ImportResult>('/api/admin/import/misa-apply', { rows, catalogSnapshot: preview.catalogSnapshot }, this.csrf(csrf)));
+  }
   apply(rows: XlsxRowValues[], preview: ImportPreview, csrf: string): Promise<ImportResult> {
     return firstValueFrom(this.http.post<ImportResult>('/api/admin/import/apply', { rows, digest: preview.digest, catalogSnapshot: preview.catalogSnapshot }, this.csrf(csrf)));
   }

@@ -1,8 +1,8 @@
 import { HttpErrorResponse } from '@angular/common/http';
 import { afterNextRender, ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
-import { AdminApi, type AdminSession, type ImportPreview, type ImportResult } from './admin-api';
-import { parseXlsx, type XlsxRowValues } from './xlsx-parser';
+import { AdminApi, type AdminSession, type MisaPreview, type ImportResult, type MisaFieldChange } from './admin-api';
+import { parseMisaXlsx, type XlsxCell } from './xlsx-parser';
 import { AdminProducts } from './admin-products';
 import { translateImportColumn, translateImportReason } from './admin-import-messages';
 
@@ -27,7 +27,8 @@ export class AdminImport {
   readonly state = signal<'loading' | 'signed-out' | 'denied' | 'ready'>('loading');
   readonly busy = signal(false);
   readonly message = signal('');
-  readonly preview = signal<ImportPreview | null>(null);
+  readonly preview = signal<MisaPreview | null>(null);
+  readonly deletionConfirmed = signal(false);
   readonly result = signal<ImportResult | null>(null);
   readonly adminMessage = signal('');
   private readonly route = inject(ActivatedRoute, { optional: true });
@@ -35,7 +36,7 @@ export class AdminImport {
     this.route?.snapshot.data['section'] ?? 'import',
   );
   readonly productId = this.route?.snapshot.paramMap?.get('id') ?? null;
-  private rows: XlsxRowValues[] | null = null;
+  private rows: XlsxCell[][] | null = null;
   private generation = 0;
 
   constructor() { afterNextRender(() => void this.restoreSession()); }
@@ -90,15 +91,14 @@ export class AdminImport {
     const file = input.files?.[0];
     input.value = '';
     const current = ++this.generation;
-    this.rows = null; this.preview.set(null); this.result.set(null); this.message.set('');
+    this.rows = null; this.preview.set(null); this.deletionConfirmed.set(false); this.result.set(null); this.message.set('');
     if (!file || !this.session()) { this.busy.set(false); return; }
     this.busy.set(true);
     try {
-      const parsed = await parseXlsx(file);
-      const rows = parsed.rows.map(row => row.values);
-      const preview = await this.api.preview(rows, this.session()!.csrfToken);
+      const rows = await parseMisaXlsx(file);
+      const preview = await this.api.misaPreview(rows, this.session()!.csrfToken);
       if (current !== this.generation) return;
-      this.rows = rows; this.preview.set(preview);
+      this.rows = rows; this.preview.set(preview); this.deletionConfirmed.set(preview.staleCandidates.length === 0);
     } catch (error) {
       if (current === this.generation) this.handleError(error, 'Không thể xem trước bảng tính.');
     } finally { if (current === this.generation) this.busy.set(false); }
@@ -106,18 +106,29 @@ export class AdminImport {
 
   async apply() {
     const session = this.session(), preview = this.preview(), rows = this.rows;
-    if (this.busy() || !session || !preview || !rows || preview.errors.length || this.applyLimitMessage(preview)) return;
+    if (this.busy() || !session || !preview || !rows || preview.errors.length || !this.canApply(preview)) return;
     this.busy.set(true); this.message.set('');
-    try { this.result.set(await this.api.apply(rows, preview, session.csrfToken)); this.preview.set(null); this.rows = null; }
+    try { this.result.set(await this.api.misaApply(rows, preview, session.csrfToken)); this.preview.set(null); this.rows = null; }
     catch (error) { this.preview.set(null); this.rows = null; this.handleError(error, 'Nhập dữ liệu thất bại. Hãy chọn tệp và xem trước lại.'); }
     finally { this.busy.set(false); }
   }
 
-  applyLimitMessage(preview: ImportPreview): string {
+  canApply(preview: MisaPreview): boolean { return !this.applyLimitMessage(preview) && (preview.staleCandidates.length === 0 || this.deletionConfirmed()); }
+  toggleDeletionConfirmation(event: Event) { this.deletionConfirmed.set((event.target as HTMLInputElement).checked); }
+  displayValue(value: unknown): string {
+    if (value == null || value === '') return '—';
+    if (typeof value === 'string' && value.startsWith('{')) { try { const parsed = JSON.parse(value) as Record<string, unknown>; return Object.values(parsed).join(', ') || value; } catch {} }
+    return String(value);
+  }
+  fieldLabel(field: string): string { return ({ sku: 'Mã hàng', name: 'Tên', brandName: 'Thương hiệu', priceMinor: 'Giá', description: 'Mô tả', slug: 'Đường dẫn', customName: 'Tên tùy chỉnh', shortDescription: 'Mô tả ngắn', size: 'Kích cỡ' } as Record<string, string>)[field] ?? field; }
+  applyLimitMessage(preview: MisaPreview): string {
+    const imageCount = new Set((this.rows ?? []).flatMap(row =>
+      typeof row[28] === 'string' ? row[28].split(/[\n,;]/).map(value => value.trim()).filter(Boolean) : [],
+    )).size;
     const exceeded = [
-      preview.counts.rows > 400 ? `dòng (${preview.counts.rows}/400)` : '',
-      preview.counts.products > 100 ? `nhóm sản phẩm (${preview.counts.products}/100)` : '',
-      preview.counts.images > 1000 ? `ảnh (${preview.counts.images}/1.000)` : '',
+      this.rows && this.rows.length > 400 ? `dòng (${this.rows.length}/400)` : '',
+      preview.products.length > 100 ? `nhóm sản phẩm (${preview.products.length}/100)` : '',
+      imageCount > 1000 ? `ảnh (${imageCount.toLocaleString('vi-VN')}/1.000)` : '',
     ].filter(Boolean);
     return exceeded.length ? `Vượt quá giới hạn nhập: ${exceeded.join(', ')}. Hãy chia nhỏ hoặc giảm dữ liệu trong bảng tính và xem trước lại.` : '';
   }

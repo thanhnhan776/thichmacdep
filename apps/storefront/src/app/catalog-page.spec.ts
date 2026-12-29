@@ -26,12 +26,20 @@ describe('catalog page resolver', () => {
     expect(api.products).toHaveBeenCalledWith({ keyword: 'dress', category: 'synthetic', page: 2, pageSize: 12, sort: 'trending' });
   });
   it('orders category filters while preserving the order of unlisted categories', async () => {
-    const names = ['Extra B', 'Khác', 'Áo dài', 'Sơ mi', 'Chân váy', 'Áo kiểu', 'Quần dài', 'Extra A', 'Áo khoác'];
+    const names = ['Extra B', 'Khác', 'Đầm', 'Áo dài', 'Sơ mi', 'Chân váy', 'Áo kiểu', 'Quần dài', 'Extra A', 'Áo khoác'];
     const categories = names.map((name, index) => ({ id: String(index), name, slug: String(index), parentId: null }));
     api.categories.mockResolvedValueOnce(categories);
     const result = await resolve();
-    expect(result.status === 'success' && result.categories.map(item => item.name)).toEqual(['Áo khoác', 'Quần dài', 'Áo kiểu', 'Sơ mi', 'Áo dài', 'Chân váy', 'Khác', 'Extra B', 'Extra A']);
+    expect(result.status === 'success' && result.categories.map(item => item.name)).toEqual(['Áo khoác', 'Quần dài', 'Áo kiểu', 'Sơ mi', 'Áo dài', 'Chân váy', 'Đầm', 'Khác', 'Extra B', 'Extra A']);
     expect(categories.map(item => item.name)).toEqual(names);
+  });
+  it('matches Misa category labels case-insensitively and keeps Khác after the named categories', async () => {
+    const names = ['khác', 'đầm', 'CHÂN VÁY', 'áo dài', 'ÁO SƠ MI', 'ÁO KIỂU', 'quần dài', 'áo khoác'];
+    api.categories.mockResolvedValueOnce(names.map((name, index) => ({ id: String(index), name, slug: String(index), parentId: null })));
+    const result = await resolve();
+    expect(result.status === 'success' && result.categories.map(item => item.name)).toEqual([
+      'áo khoác', 'quần dài', 'ÁO KIỂU', 'ÁO SƠ MI', 'áo dài', 'CHÂN VÁY', 'đầm', 'khác',
+    ]);
   });
   it('rejects invalid and repeated parameters with 400', async () => {
     expect((await resolve({ page: ['1', '2'] })).status).toBe('invalid');

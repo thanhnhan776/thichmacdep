@@ -4,6 +4,9 @@ import { verifyCsrf } from '../services/admin-auth';
 import { validateXlsxInput } from '../services/xlsx-input';
 import { previewXlsxImport } from '../services/xlsx-preview';
 import { applyXlsxImport } from '../services/xlsx-import';
+import { applyMisaReconciliation } from '../services/misa-reconcile';
+import { mapMisaProducts, validateMisaRows, type MisaCell } from '../services/xlsx-rows';
+import { previewMisaReconciliation } from '../services/misa-preview';
 
 type AdminEnv = { Bindings: AdminAuthBindings; Variables: { admin: { id: string; email: string }; adminToken: string } };
 // Includes a small allowance for the JSON envelope around the 5 MiB row limit.
@@ -45,7 +48,7 @@ export function createAdminImportRoutes(options: TestOptions = {}) {
   });
   app.post('/:action', async (c) => {
     const action = c.req.param('action');
-    if (action !== 'preview' && action !== 'apply') return c.json({ error: { code: 'NOT_FOUND', message: 'Not found' } }, 404);
+    if (action !== 'preview' && action !== 'apply' && action !== 'misa-apply' && action !== 'misa-preview') return c.json({ error: { code: 'NOT_FOUND', message: 'Not found' } }, 404);
     if (!/^application\/json(?:\s*;|\s*$)/i.test(c.req.header('Content-Type') ?? '')) return c.json(invalid, 400);
     let body: unknown;
     try { body = await readBody(c.req.raw); } catch (error) {
@@ -54,10 +57,42 @@ export function createAdminImportRoutes(options: TestOptions = {}) {
     }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return c.json(invalid, 400);
     const data = body as Record<string, unknown>;
-    const allowed = action === 'preview' ? ['rows'] : ['rows', 'digest', 'catalogSnapshot'];
+    const allowed = action === 'preview' || action === 'misa-preview' ? ['rows'] : action === 'misa-apply' ? ['rows', 'catalogSnapshot'] : ['rows', 'digest', 'catalogSnapshot'];
     if (Object.keys(data).some(key => !allowed.includes(key)) || !Object.hasOwn(data, 'rows') ||
         (action === 'apply' && (typeof data.digest !== 'string' || !/^[a-f0-9]{64}$/.test(data.digest) ||
-          typeof data.catalogSnapshot !== 'string' || !/^[a-f0-9]{64}$/.test(data.catalogSnapshot)))) return c.json(invalid, 400);
+          typeof data.catalogSnapshot !== 'string' || !/^[a-f0-9]{64}$/.test(data.catalogSnapshot))) ||
+        (action === 'misa-apply' && (typeof data.catalogSnapshot !== 'string' || !/^[a-f0-9]{64}$/.test(data.catalogSnapshot)))) return c.json(invalid, 400);
+    if (action === 'misa-preview') {
+      if (!Array.isArray(data.rows) || data.rows.some(row => !Array.isArray(row) ||
+          row.some((cell: unknown) => !(cell === null || typeof cell === 'string' || typeof cell === 'boolean' ||
+            (typeof cell === 'number' && Number.isFinite(cell))) || (typeof cell === 'string' && cell.length > 8192))) ||
+          data.rows.length > 10000 || data.rows.reduce((count: number, row: unknown[]) => count + row.length, 0) > 200000) return c.json(invalid, 400);
+      return c.json(await previewMisaReconciliation(c.env.DB, data.rows as MisaCell[][]));
+    }
+    if (action === 'misa-apply') {
+      if (!Array.isArray(data.rows) || data.rows.some(row => !Array.isArray(row) ||
+          row.some((cell: unknown) => !(cell === null || typeof cell === 'string' || typeof cell === 'boolean' ||
+            (typeof cell === 'number' && Number.isFinite(cell))) ||
+            (typeof cell === 'string' && cell.length > 8192))) ||
+          data.rows.length > 10000 || data.rows.reduce((count: number, row: unknown[]) => count + row.length, 0) > 200000) return c.json(invalid, 400);
+      const misaRows = data.rows as MisaCell[][];
+      const validation = validateMisaRows(misaRows);
+      const mapped = mapMisaProducts(validation.records);
+      if (validation.errors.length || mapped.errors.length) return c.json(invalid, 400);
+      const excludedCodes = validation.candidates.map(candidate => {
+        if (candidate.row === null) return '';
+        const sourceRow = misaRows[candidate.row - 3];
+        return Array.isArray(sourceRow) && typeof sourceRow[0] === 'string' ? sourceRow[0] : '';
+      });
+      try {
+        return c.json(await applyMisaReconciliation(c.env.DB, mapped.products, data.catalogSnapshot as string, excludedCodes));
+      } catch (error) {
+        if (error instanceof Error && error.message === 'Misa preview stale') {
+          return c.json({ error: { code: 'IMPORT_CONFLICT', message: 'Import conflict; preview again or resolve manually' } }, 409);
+        }
+        throw error;
+      }
+    }
     try { await validateXlsxInput(data.rows); } catch { return c.json(invalid, 400); }
     if (action === 'preview') return c.json(await previewXlsxImport(c.env.DB, data.rows));
     try {

@@ -57,29 +57,60 @@
     @if (preview(); as review) {
       <section class="card" aria-labelledby="preview-title">
         <h2 id="preview-title">Kiểm tra bản xem trước</h2>
-        <p>Số lượng được ước tính theo danh mục hiện tại. Việc nhập có thể thất bại nếu danh mục thay đổi.</p>
-        <dl class="counts">
-          <div><dt>Dòng</dt><dd>{{ review.counts.rows }}</dd></div>
-          <div><dt>Hàng hóa</dt><dd>{{ review.counts.goods }}</dd></div>
-          <div><dt>Dịch vụ</dt><dd>{{ review.counts.services }}</dd></div>
-          <div><dt>Không xác định</dt><dd>{{ review.counts.unknown }}</dd></div>
-          <div><dt>Sản phẩm</dt><dd>{{ review.counts.products }}</dd></div>
-          <div><dt>Ảnh</dt><dd>{{ review.counts.images }}</dd></div>
-          <div><dt>Sẽ tạo</dt><dd>{{ review.counts.creates }}</dd></div>
-          <div><dt>Sẽ cập nhật</dt><dd>{{ review.counts.updates }}</dd></div>
+        <p>Bản xem trước là đối chiếu, chưa ghi thay đổi vào danh mục. Việc áp dụng dùng đúng các dòng và ảnh chụp danh mục đã xem; nếu danh mục đổi, hãy xem trước lại.</p>
+        <dl class="counts reconciliation-counts">
+          <div class="added"><dt>Thêm</dt><dd>{{ review.counts.added }}</dd></div>
+          <div class="updated"><dt>Cập nhật</dt><dd>{{ review.counts.updated }}</dd></div>
+          <div class="deleted"><dt>Cần rà soát / có thể xóa</dt><dd>{{ review.counts.deleted }}</dd></div>
+          <div class="unchanged"><dt>Không đổi</dt><dd>{{ review.counts.unchanged }}</dd></div>
         </dl>
-        <h3>Lỗi ({{ review.errors.length }})</h3>
+        <h3>Đối chiếu sản phẩm ({{ review.products.length }})</h3>
+        @if (review.products.length) {
+          <div class="product-diffs">
+            @for (product of review.products; track product.identity) {
+              <details class="diff-item">
+                <summary><span class="status" [attr.data-status]="product.status">{{ product.status }}</span> {{ product.identity }}</summary>
+                <div class="diff-fields">
+                  @for (field of product.fields; track field.field) {
+                    <div class="field-diff"><strong>{{ fieldLabel(field.field) }}</strong><span class="status" [attr.data-status]="field.status">{{ field.status }}</span>
+                      @if (field.preserved) { <span>Giữ nguyên</span> }
+                      @else { <span>{{ displayValue(field.current) }} → {{ displayValue(field.incoming) }}</span> }
+                    </div>
+                  }
+                  @for (variant of product.variants; track variant.identity) {
+                    <section class="variant-diff"><h4><span class="status" [attr.data-status]="variant.status">{{ variant.status }}</span> Biến thể: {{ variant.identity }}</h4>
+                      @for (field of variant.fields; track field.field) {
+                        <div class="field-diff"><strong>{{ fieldLabel(field.field) }}</strong><span class="status" [attr.data-status]="field.status">{{ field.status }}</span>
+                          @if (field.preserved) { <span>Giữ nguyên</span> } @else { <span>{{ displayValue(field.current) }} → {{ displayValue(field.incoming) }}</span> }
+                        </div>
+                      }
+                    </section>
+                  }
+                </div>
+              </details>
+            }
+          </div>
+        } @else { <p>Không có sản phẩm để đối chiếu khi đang có lỗi dữ liệu.</p> }
+        <h3>Lỗi / xung đột danh tính ({{ review.errors.length }})</h3>
         @if (review.errors.length) {
-          <ul>@for (issue of review.errors; track $index) { <li>Dòng {{ issue.row ?? '—' }}, {{ translateImportColumn(issue.column) }}: {{ translateImportReason(issue.reason) }}</li> }</ul>
-          <p>Hãy sửa các lỗi này và chọn lại tệp trước khi nhập.</p>
-        } @else { <p>Không có lỗi kiểm tra dữ liệu.</p> }
-        <h3>Đã bỏ qua ({{ review.skipped.length }})</h3>
-        @if (review.skipped.length) {
-          <ul>@for (issue of review.skipped; track $index) { <li>Dòng {{ issue.row ?? '—' }}, {{ translateImportColumn(issue.column) }}: {{ translateImportReason(issue.reason) }}</li> }</ul>
-        } @else { <p>Không có dòng nào bị bỏ qua.</p> }
-        <p>Việc nhập sẽ thay đổi danh mục. Mỗi lần nhập tối đa 400 dòng, 100 nhóm sản phẩm và 1.000 ảnh.</p>
+          <ul>@for (issue of review.errors; track $index) { <li>Dòng {{ issue.row ?? '—' }}, {{ issue.column }}: {{ translateImportReason(issue.reason) }}</li> }</ul>
+          <p>Chưa có thay đổi nào được áp dụng. Hãy sửa lỗi hoặc xử lý xung đột danh tính, rồi chọn lại tệp.</p>
+        } @else { <p>Không có lỗi kiểm tra hoặc xung đột danh tính.</p> }
+        <h3>Dòng cần loại trừ / rà soát ({{ review.candidates.length }})</h3>
+        @if (review.candidates.length) {
+          <ul>@for (issue of review.candidates; track $index) { <li>Dòng {{ issue.row ?? '—' }}: {{ translateImportReason(issue.reason) }}</li> }</ul>
+        } @else { <p>Không có dòng bị đánh dấu cần rà soát.</p> }
+        <section class="stale-candidates" aria-labelledby="stale-title">
+          <h3 id="stale-title">Sản phẩm cũ không có trong tệp ({{ review.staleCandidates.length }})</h3>
+          @if (review.staleCandidates.length) {
+            <p>Các sản phẩm này sẽ không tự động bị xóa. Hãy rà soát danh sách trước; xác nhận bên dưới chỉ ghi nhận rằng bạn đã xem xét, không đồng nghĩa chúng sẽ bị xóa bởi lần nhập này.</p>
+            <ul>@for (item of review.staleCandidates; track item.productId) { <li>Mã {{ item.sku ?? 'không có mã' }} — {{ item.reason }} (chỉ rà soát thủ công)</li> }</ul>
+            <label class="confirm-deletions"><input type="checkbox" [checked]="deletionConfirmed()" (change)="toggleDeletionConfirmation($event)" [disabled]="busy()"> Tôi đã rà soát các sản phẩm cũ ở trên và hiểu rằng việc xóa cần được xử lý thủ công.</label>
+          } @else { <p>Không có sản phẩm cũ cần rà soát.</p> }
+        </section>
+        <p>Việc nhập sẽ thay đổi danh mục. Chỉ áp dụng khi dữ liệu hợp lệ và đã xác nhận rà soát các ứng viên cũ.</p>
         @if (applyLimitMessage(review); as limitMessage) { <p role="alert">{{ limitMessage }}</p> }
-        <button type="button" (click)="apply()" [disabled]="busy() || review.errors.length > 0 || !!applyLimitMessage(review)">Áp dụng nhập dữ liệu</button>
+        <button type="button" (click)="apply()" [disabled]="busy() || review.errors.length > 0 || !canApply(review)">Áp dụng đối chiếu Misa</button>
       </section>
     }
     }

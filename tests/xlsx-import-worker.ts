@@ -1,6 +1,9 @@
 import { applyXlsxImport } from '../apps/api/src/services/xlsx-import.ts';
 import { validateXlsxInput } from '../apps/api/src/services/xlsx-input.ts';
 import { previewXlsxImport } from '../apps/api/src/services/xlsx-preview.ts';
+import { applyMisaReconciliation, misaCatalogSnapshot } from '../apps/api/src/services/misa-reconcile.ts';
+import { mapMisaProducts, validateMisaRows } from '../apps/api/src/services/xlsx-rows.ts';
+import { previewMisaReconciliation } from '../apps/api/src/services/misa-preview.ts';
 
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -99,6 +102,205 @@ async function testSlugs(db: D1Database) {
   check(categories.results.length === 2 && categories.results[0].slug === 'thoi-trang-2' && categories.results[0].count === 2 && categories.results[1].slug === 'thoi-trang-3', 'category slug reservation incorrect');
   await apply(rows.map(item => ({ ...item, 'Tên hàng': 'Tên khác' })));
   check(JSON.stringify(before) === JSON.stringify(await products()), 'product slug changed on reimport');
+}
+
+async function testMisaReconciliation(db: D1Database) {
+  const productId = crypto.randomUUID();
+  const variantId = crypto.randomUUID();
+  const staleId = crypto.randomUUID();
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const parentCode = `MISA-${suffix}`;
+  const childCode = `${parentCode}-S`;
+  await db.prepare(`INSERT INTO products
+    (id, sku, slug, name, custom_name, short_description, description, brand_name, price_minor, created_at, updated_at)
+    VALUES (?, ?, ?, 'Old imported name', 'Editorial title', 'Editorial teaser', 'Editorial description', 'Old brand', 100, 'now', 'now')`)
+    .bind(productId, parentCode, `misa-${suffix}`).run();
+  await db.prepare(`INSERT INTO external_product_mappings
+    (id, provider, external_id, product_id, created_at, updated_at) VALUES (?, 'xlsx:kiotviet', ?, ?, 'now', 'now')`)
+    .bind(crypto.randomUUID(), `legacy-${suffix}`, productId).run();
+  await db.prepare(`INSERT INTO website_product_settings
+    (product_id, seo_title, is_hidden, created_at, updated_at) VALUES (?, 'Website title', 1, 'now', 'now')`).bind(productId).run();
+  await db.prepare(`INSERT INTO product_variants
+    (id, product_id, sku, name, custom_name, description, price_minor, is_active)
+    VALUES (?, ?, ?, 'Old variant', 'Editorial size', 'Variant editorial copy', 100, 1)`)
+    .bind(variantId, productId, childCode).run();
+  await db.prepare('INSERT INTO xlsx_variant_mappings (sku, product_id, variant_id) VALUES (?, ?, ?)')
+    .bind(childCode.toLowerCase(), productId, variantId).run();
+  const oldImageId = crypto.randomUUID();
+  const assignedOldImageId = crypto.randomUUID();
+  const otherProductId = crypto.randomUUID();
+  await db.prepare(`INSERT INTO products (id, slug, name, created_at, updated_at) VALUES (?, ?, 'Other owner', 'now', 'now')`)
+    .bind(otherProductId, `misa-other-${suffix}`).run();
+  await db.prepare(`INSERT INTO product_images (id, product_id, source_url, position, created_at, updated_at)
+    VALUES (?, ?, 'https://cdn-images.kiotviet.vn/obsolete.jpg', 0, 'now', 'now'),
+           (?, ?, 'https://cdn-images.kiotviet.vn/shared.jpg', 1, 'now', 'now')`)
+    .bind(oldImageId, productId, assignedOldImageId, productId).run();
+  await db.prepare(`INSERT INTO xlsx_product_images (product_id, source_url, image_id, position, created_by_xlsx)
+    VALUES (?, 'https://cdn-images.kiotviet.vn/obsolete.jpg', ?, 0, 1),
+           (?, 'https://cdn-images.kiotviet.vn/shared.jpg', ?, 1, 1),
+           (?, 'https://cdn-images.kiotviet.vn/shared.jpg', ?, 0, 0)`)
+    .bind(productId, oldImageId, productId, assignedOldImageId, otherProductId, assignedOldImageId).run();
+  await db.prepare('INSERT INTO product_variant_images (variant_id, image_id, position) VALUES (?, ?, 0)')
+    .bind(variantId, assignedOldImageId).run();
+  await db.prepare(`INSERT INTO products (id, sku, slug, name, created_at, updated_at) VALUES (?, 'PSDH', ?, 'Old fee', 'now', 'now')`)
+    .bind(staleId, `misa-fee-${suffix}`).run();
+  await db.prepare(`INSERT INTO external_product_mappings
+    (id, provider, external_id, product_id, created_at, updated_at) VALUES (?, 'xlsx:kiotviet', 'PSDH', ?, 'now', 'now')`)
+    .bind(crypto.randomUUID(), staleId).run();
+  const preservedCategoryId = `misa-category-${suffix}`;
+  const priorCategoryId = `misa-prior-category-${suffix}`;
+  await db.prepare(`INSERT INTO categories (id, name, slug, is_active, created_at, updated_at)
+    VALUES (?, ' áo khoác ', ?, 1, 'now', 'now'), (?, 'Prior category', ?, 1, 'now', 'now')`)
+    .bind(preservedCategoryId, `misa-category-url-${suffix}`, priorCategoryId, `misa-prior-url-${suffix}`).run();
+  await db.prepare('INSERT INTO product_category (product_id, category_id) VALUES (?, ?)')
+    .bind(productId, priorCategoryId).run();
+
+  const parent = Array(29).fill(null);
+  Object.assign(parent, { 0: parentCode, 6: 'Misa authoritative name', 7: 'NHH000001', 9: 250000, 11: 'THÍCH MẶC ĐẸP', 28: 'https://images.misa.vn/synthetic.jpg' });
+  const child = Array(29).fill(null);
+  Object.assign(child, { 0: childCode, 1: parentCode, 6: 'Misa authoritative name - S', 9: 250000, 28: 'https://images.misa.vn/child.jpg' });
+  const validation = validateMisaRows([parent, child]);
+  check(validation.errors.length === 0, 'Misa synthetic input validation');
+  const mapped = mapMisaProducts(validation.records);
+  check(mapped.errors.length === 0, 'Misa synthetic mapping');
+  // Arrange: the existing product currently links to a different category.
+  // Act: preview the authoritative Misa category before applying it.
+  const categoryPreview = await previewMisaReconciliation(db, [parent, child]);
+  const previewCategory = categoryPreview.products.find(item => item.productId === productId)
+    ?.fields.find(field => field.field === 'category');
+  // Assert: preview exposes the exact relationship replacement before writes.
+  check(previewCategory?.status === 'updated' &&
+    JSON.stringify(previewCategory.current) === JSON.stringify(['Prior category']) &&
+    JSON.stringify(previewCategory.incoming) === JSON.stringify(['Áo khoác']),
+  'Misa category preview did not report the incoming relationship change');
+  const snapshot = await misaCatalogSnapshot(db, mapped.products);
+  const result = await applyMisaReconciliation(db, mapped.products, snapshot, ['PSDH']);
+  check(result.created === 0 && result.updated === 1, 'Misa matched update counts');
+  check(result.staleCandidates.some(candidate => candidate.productId === staleId && candidate.reason === 'excluded-from-misa'),
+    'excluded legacy record not surfaced as candidate');
+  const product = await db.prepare(`SELECT id, slug, name, custom_name, short_description, description, brand_name, price_minor
+    FROM products WHERE id = ?`).bind(productId).first<{ id: string; slug: string; name: string; custom_name: string; short_description: string; description: string; brand_name: string; price_minor: number }>();
+  check(product?.id === productId && product.slug === `misa-${suffix}` && product.name === 'Misa authoritative name' &&
+    product.custom_name === 'Editorial title' && product.short_description === 'Editorial teaser' &&
+    product.description === 'Editorial description' && product.brand_name === 'Thích Mặc Đẹp' && product.price_minor === 100,
+  'Misa source ownership or identity preservation failed');
+  const newParentCode = `MISA-NEW-${suffix}`;
+  const newChildCode = `${newParentCode}-M`;
+  const newParent = Array(29).fill(null);
+  Object.assign(newParent, { 0: newParentCode, 6: 'New Misa item', 7: 'NHH000002', 9: 360000, 11: 'Misa brand' });
+  const newChild = Array(29).fill(null);
+  Object.assign(newChild, { 0: newChildCode, 1: newParentCode, 6: 'New Misa item - M', 7: 'NHH000002', 9: 360000 });
+  const newMapped = mapMisaProducts(validateMisaRows([newParent, newChild]).records).products;
+  const newSnapshot = await misaCatalogSnapshot(db, newMapped);
+  const newResult = await applyMisaReconciliation(db, newMapped, newSnapshot);
+  const createdProduct = await db.prepare('SELECT id, price_minor FROM products WHERE sku = ?')
+    .bind(newParentCode).first<{ id: string; price_minor: number }>();
+  const createdVariant = await db.prepare('SELECT price_minor FROM product_variants WHERE sku = ?')
+    .bind(newChildCode).first<{ price_minor: number }>();
+  check(newResult.created === 1 && createdProduct?.price_minor === 360000 && createdVariant?.price_minor === 360000,
+    'Misa prices were not applied to new product and variant records');
+  // Arrange: prior links have no ownership provenance; confirmed imported-product reconciliation replaces them.
+  // Assert: normalized-name category matching preserves stable category identity and slug.
+  const categoryLink = await db.prepare(`SELECT c.id, c.name, c.slug FROM product_category pc
+    JOIN categories c ON c.id = pc.category_id WHERE pc.product_id = ?`).bind(productId)
+    .first<{ id: string; name: string; slug: string }>();
+  check(categoryLink?.id === preservedCategoryId && categoryLink.name === 'Áo khoác' &&
+    categoryLink.slug === `misa-category-url-${suffix}`, 'Misa category reuse or link replacement failed');
+  check(!await db.prepare('SELECT 1 FROM product_category WHERE product_id = ? AND category_id = ?')
+    .bind(productId, priorCategoryId).first(), 'prior imported category link was not replaced');
+  const createdCategory = await db.prepare(`SELECT c.id, c.slug FROM external_category_mappings m
+    JOIN categories c ON c.id = m.category_id WHERE m.provider = 'xlsx:misa' AND m.external_id = 'nhh000002'`)
+    .first<{ id: string; slug: string }>();
+  check(!!createdCategory?.id && !!createdCategory.slug, 'missing Misa category was not created and mapped');
+  check(!await db.prepare('SELECT 1 FROM product_category WHERE product_id = ? AND category_id = ?')
+    .bind(otherProductId, preservedCategoryId).first(), 'category reconciliation changed another product');
+  // Arrange: an unknown source category code is not guessed from its display text.
+  const unknownCategoryRow = [...parent];
+  unknownCategoryRow[7] = 'NHH999999';
+  // Act: validate the source category mapping.
+  const unknownValidation = validateMisaRows([unknownCategoryRow]);
+  // Assert: unsafe unknown categories are rejected before apply.
+  check(unknownValidation.errors.length > 0, 'unknown Misa category code was accepted');
+
+  // Arrange: create a duplicate normalized category label in the complete D1 category universe.
+  await db.prepare(`INSERT INTO categories (id, name, slug, is_active, created_at, updated_at)
+    VALUES (?, 'ÁO KHOÁC', ?, 1, 'now', 'now')`)
+    .bind(`misa-ambiguous-category-${suffix}`, `misa-ambiguous-url-${suffix}`).run();
+  const ambiguousSnapshot = await misaCatalogSnapshot(db, mapped.products);
+  // Act: apply must fail closed before executing category or product writes.
+  let ambiguousRejected = false;
+  try { await applyMisaReconciliation(db, mapped.products, ambiguousSnapshot); }
+  catch (error) { ambiguousRejected = String(error).includes('Ambiguous existing Misa category name'); }
+  // Assert: ambiguous category matching blocks the whole apply.
+  check(ambiguousRejected, 'ambiguous Misa category was applied');
+  await db.prepare('DELETE FROM categories WHERE id = ?').bind(`misa-ambiguous-category-${suffix}`).run();
+
+  // Arrange: persist a contradictory code-to-category mapping.
+  await db.prepare(`UPDATE external_category_mappings SET category_id = ?
+    WHERE provider = 'xlsx:misa' AND external_id = 'nhh000001'`).bind(priorCategoryId).run();
+  const conflictingSnapshot = await misaCatalogSnapshot(db, mapped.products);
+  // Act: attempt apply against the conflicting mapping.
+  let conflictRejected = false;
+  try { await applyMisaReconciliation(db, mapped.products, conflictingSnapshot); }
+  catch (error) { conflictRejected = String(error).includes('Conflicting existing Misa category mapping'); }
+  // Assert: category mapping conflicts block apply.
+  check(conflictRejected, 'conflicting Misa category mapping was applied');
+  await db.prepare(`DELETE FROM external_category_mappings WHERE provider = 'xlsx:misa' AND external_id = 'nhh000001'`)
+    .run();
+  const variant = await db.prepare('SELECT id, name, custom_name, description, price_minor FROM product_variants WHERE id = ?')
+    .bind(variantId).first<{ id: string; name: string; custom_name: string; description: string; price_minor: number }>();
+  check(variant?.id === variantId && variant.name === 'Misa authoritative name - S' &&
+    variant.custom_name === 'Editorial size' && variant.description === 'Variant editorial copy' && variant.price_minor === 100,
+  'Misa variant ownership failed');
+  const settings = await db.prepare('SELECT seo_title, is_hidden FROM website_product_settings WHERE product_id = ?')
+    .bind(productId).first<{ seo_title: string; is_hidden: number }>();
+  check(settings?.seo_title === 'Website title' && settings.is_hidden === 1, 'Misa apply changed website settings');
+  check(!!await db.prepare('SELECT 1 FROM external_product_mappings WHERE provider = ? AND external_id = ? AND product_id = ?')
+    .bind('xlsx:misa', parentCode.toLowerCase(), productId).first(), 'Misa identity mapping not written');
+  check(!!await db.prepare('SELECT 1 FROM product_images WHERE product_id = ? AND source_url = ?')
+    .bind(productId, 'https://images.misa.vn/synthetic.jpg').first(), 'validated Misa image not written');
+  check(!!await db.prepare('SELECT 1 FROM product_images WHERE product_id = ? AND source_url = ?')
+    .bind(productId, 'https://images.misa.vn/child.jpg').first(), 'child Misa image not written');
+  const parentImage = await db.prepare('SELECT id FROM product_images WHERE product_id = ? AND source_url = ?')
+    .bind(productId, 'https://images.misa.vn/synthetic.jpg').first<{ id: string }>();
+  const childImage = await db.prepare('SELECT id FROM product_images WHERE product_id = ? AND source_url = ?')
+    .bind(productId, 'https://images.misa.vn/child.jpg').first<{ id: string }>();
+  check(parentImage && childImage, 'Misa image IDs missing before reorder regression');
+  await db.prepare('UPDATE product_images SET position = CASE WHEN id = ? THEN 0 ELSE 1 END WHERE product_id = ?')
+    .bind(childImage.id, productId).run();
+  await db.prepare('UPDATE xlsx_product_images SET position = CASE WHEN image_id = ? THEN 0 ELSE 1 END WHERE product_id = ?')
+    .bind(childImage.id, productId).run();
+  const reorderedPreview = await previewMisaReconciliation(db, [parent, child]);
+  check(reorderedPreview.products[0]?.fields.find(field => field.field === 'images')?.status === 'updated',
+    'Misa preview missed image order change');
+  await applyMisaReconciliation(db, mapped.products, reorderedPreview.catalogSnapshot);
+  const orderedMisaImages = await db.prepare(`SELECT i.id, i.source_url, i.position, x.position AS owned_position
+    FROM product_images i JOIN xlsx_product_images x ON x.image_id = i.id
+    WHERE i.product_id = ? AND x.product_id = ? ORDER BY i.position`).bind(productId, productId)
+    .all<{ id: string; source_url: string; position: number; owned_position: number }>();
+  check(orderedMisaImages.results.map(image => image.source_url).join(',') ===
+    'https://images.misa.vn/synthetic.jpg,https://images.misa.vn/child.jpg' &&
+    orderedMisaImages.results.map(image => image.owned_position).join(',') === '0,1' &&
+    orderedMisaImages.results.find(image => image.source_url === 'https://images.misa.vn/synthetic.jpg')?.id === parentImage.id &&
+    orderedMisaImages.results.find(image => image.source_url === 'https://images.misa.vn/child.jpg')?.id === childImage.id,
+  'Misa apply did not restore parent/child order or preserve image IDs');
+  check(!await db.prepare('SELECT 1 FROM product_images WHERE id = ?').bind(oldImageId).first(), 'obsolete unreferenced XLSX image retained');
+  check(!!await db.prepare('SELECT 1 FROM product_images WHERE id = ?').bind(assignedOldImageId).first(), 'variant-assigned image was deleted');
+  check(!!await db.prepare('SELECT 1 FROM xlsx_product_images WHERE product_id = ? AND image_id = ?')
+    .bind(otherProductId, assignedOldImageId).first(), 'other ownership link was deleted');
+  const emptyParent = Array(29).fill(null);
+  Object.assign(emptyParent, { 0: parentCode, 6: 'Misa authoritative name', 9: 250000, 11: 'Misa brand' });
+  const emptyChild = Array(29).fill(null);
+  Object.assign(emptyChild, { 0: childCode, 1: parentCode, 6: 'Misa authoritative name - S', 9: 250000 });
+  const emptyMapped = mapMisaProducts(validateMisaRows([emptyParent, emptyChild]).records).products;
+  await applyMisaReconciliation(db, emptyMapped, await misaCatalogSnapshot(db, emptyMapped));
+  check(!await db.prepare('SELECT 1 FROM xlsx_product_images WHERE product_id = ? AND source_url LIKE ?')
+    .bind(productId, 'https://images.misa.vn/%').first(), 'empty Misa input retained source-owned image links');
+  check(!await db.prepare('SELECT 1 FROM product_images WHERE product_id = ? AND source_url = ?')
+    .bind(productId, 'https://images.misa.vn/synthetic.jpg').first(), 'empty Misa input retained unreferenced source image');
+  check(!!await db.prepare('SELECT 1 FROM product_images WHERE id = ?').bind(assignedOldImageId).first(),
+    'empty Misa input removed variant-assigned image');
+  check(!!await db.prepare('SELECT 1 FROM products WHERE id = ?').bind(staleId).first(), 'stale record was silently deleted');
 }
 
 export default {
@@ -257,6 +459,7 @@ export default {
       check(after?.count === 4 && variantsAfter?.count === 4, 'collision import mutated catalog');
       await testSyntheticWorkbook(db);
       await testSlugs(db);
+      await testMisaReconciliation(db);
       return Response.json({ ok: true });
     } catch (error) {
       return Response.json({ error: String(error) }, { status: 500 });
