@@ -2,6 +2,7 @@ import { publicImageUrl } from './image-url.ts';
 import { normalizeSearchTerm } from './slugs.ts';
 import { normalizeCustomName } from '../../../shared/search-normalization.ts';
 import { sortGarmentSizes } from '../../../shared/garment-sizes.ts';
+import { attributesJsonWithInferredSize, inferVariantSize } from '../../../shared/variant-attributes.ts';
 
 /** Public catalog reads. Database errors are propagated to the caller. */
 export interface ProductListInput {
@@ -160,10 +161,10 @@ export async function listProducts(db: D1Database, input: ProductListInput, imag
       db.prepare(`SELECT product_id AS productId, source_url AS url, alt_text AS altText
         FROM product_images WHERE product_id IN (${placeholders}) ORDER BY product_id, position, id`)
         .bind(...ids).all<{ productId: string; url: string | null; altText: string | null }>(),
-      db.prepare(`SELECT product_id AS productId, attributes_json AS attributesJson
+      db.prepare(`SELECT product_id AS productId, sku, name, attributes_json AS attributesJson
         FROM product_variants WHERE product_id IN (${placeholders}) AND is_active = 1
         ORDER BY product_id, name COLLATE NOCASE, id`)
-        .bind(...ids).all<{ productId: string; attributesJson: string | null }>(),
+        .bind(...ids).all<{ productId: string; sku: string | null; name: string; attributesJson: string | null }>(),
     ]);
     const byId = new Map(items.map((item) => [item.id, item]));
     for (const image of images.results) {
@@ -173,15 +174,9 @@ export async function listProducts(db: D1Database, input: ProductListInput, imag
     }
     for (const variant of variants.results) {
       const item = byId.get(variant.productId);
-      if (!item || !variant.attributesJson) continue;
-      try {
-        const attributes: unknown = JSON.parse(variant.attributesJson);
-        if (!attributes || typeof attributes !== 'object' || Array.isArray(attributes)) continue;
-        const size: unknown = (attributes as Record<string, unknown>).size;
-        if (typeof size === 'string' && size.trim() && !item.sizes.includes(size.trim())) item.sizes.push(size.trim());
-      } catch {
-        // Malformed provider attributes are not public size information.
-      }
+      if (!item) continue;
+      const size = storedSize(variant.attributesJson) ?? inferVariantSize(variant);
+      if (size && !item.sizes.includes(size)) item.sizes.push(size);
     }
     for (const item of items) item.sizes = sortGarmentSizes(item.sizes);
   }
@@ -223,8 +218,21 @@ export async function getProductBySlug(db: D1Database, slug: string, imageBase?:
     assigned.set(assignment.variantId, list);
   }
   return { ...toProduct(row), images: publicImages, variants: variants.results.map(variant => ({
-    ...variant, images: assigned.get(variant.id) ?? publicImages,
+    ...variant, attributesJson: attributesJsonWithInferredSize(variant), images: assigned.get(variant.id) ?? publicImages,
   })), categories: categories.results };
+}
+
+function storedSize(attributesJson: string | null): string | null {
+  if (!attributesJson) return null;
+  try {
+    const attributes: unknown = JSON.parse(attributesJson);
+    if (!attributes || typeof attributes !== 'object' || Array.isArray(attributes)) return null;
+    const size: unknown = (attributes as Record<string, unknown>).size;
+    return typeof size === 'string' && size.trim() ? size.trim() : null;
+  } catch {
+    // Malformed provider attributes are not public size information.
+    return null;
+  }
 }
 
 export async function listCategories(db: D1Database): Promise<Category[]> {

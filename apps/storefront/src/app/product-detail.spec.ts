@@ -253,7 +253,7 @@ describe('product detail page', () => {
   it('prefers nonblank custom variant names and retains attribute fallback', () => {
     const variant = { ...product.variants[0], attributesJson: '{"size":"M"}' };
     expect(variantLabel({ ...variant, customName: '  Special  ' })).toBe('Special');
-    expect(variantLabel({ ...variant, customName: '  ' })).toBe('size: M');
+    expect(variantLabel({ ...variant, customName: '  ' })).toBe('Size: M');
     expect(variantLabel({ ...variant, customName: null, attributesJson: null })).toBe(variant.name);
   });
   it('switches galleries in assignment order and resets the selected thumbnail', () => {
@@ -291,8 +291,8 @@ describe('product detail page', () => {
     ];
     expect(sortVariants(variants).map(item => item.id)).toEqual(['small', 'medium', 'large', 'bad', 'array']);
     expect(variants[0].id).toBe('bad');
-    expect(variantLabel(variants[1])).toBe('size: 2XL / color: Red / fabric: Cotton');
-    expect(variantLabel(variants[2])).toBe('SIZE: S / color: Blue');
+    expect(variantLabel(variants[1])).toBe('Size: 2XL / Color: Red / Fabric: Cotton');
+    expect(variantLabel(variants[2])).toBe('SIZE: S / Color: Blue');
     expect(variantLabel(variants[0])).toBe(base.name);
     expect(variantLabel(variants[4])).toBe(base.name);
   });
@@ -304,21 +304,47 @@ describe('product detail page', () => {
     const fixture = TestBed.createComponent(ProductDetail);
     fixture.detectChanges();
     const buttons = Array.from(fixture.nativeElement.querySelectorAll('.variants button')) as HTMLButtonElement[];
-    expect(buttons.map(button => button.textContent?.trim())).toEqual(['size: S / color: Blue', 'size: M / color: Black', 'size: L / color: Red']);
+    expect(buttons.map(button => button.textContent?.trim())).toEqual(['Size: S / Color: Blue', 'Size: M / Color: Black', 'Size: L / Color: Red']);
     buttons[0].click();
     fixture.detectChanges();
     expect(buttons[0].getAttribute('aria-pressed')).toBe('true');
-    expect(fixture.nativeElement.querySelector('legend').textContent).toContain('size: S / color: Blue');
+    expect(fixture.nativeElement.querySelector('legend').textContent).toContain('Size: S / Color: Blue');
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal('navigator', { clipboard: { writeText } });
     try {
       await fixture.componentInstance.copyInquiry();
-      expect(writeText).toHaveBeenCalledWith(expect.stringContaining('size: S / color: Blue (SKU-S)'));
+      expect(writeText).toHaveBeenCalledWith(expect.stringContaining('Size: S / Color: Blue (SKU-S)'));
       expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining('Xin chào, tôi quan tâm đến sản phẩm Synthetic garment'));
       fixture.componentInstance.language.set('en');
       await fixture.componentInstance.copyInquiry();
       expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining("Hello, I'm interested in Synthetic garment"));
     } finally { fixture.componentInstance.language.set('vi'); localStorage.removeItem('storefront-language'); vi.unstubAllGlobals(); }
+  });
+  it('extracts size from verbose variant names when attributes are missing', async () => {
+    const variants = ['M', 'S', 'L'].map(size => ({
+      ...product.variants[0], id: size, sku: `ADD7-${size}`, name: `Áo dài Hoa Hồng (${size})`, attributesJson: null,
+    }));
+    expect(variants.map(variantLabel)).toEqual(['Size: M', 'Size: S', 'Size: L']);
+    expect(sortVariants(variants).map(item => item.id)).toEqual(['S', 'M', 'L']);
+    expect(variantDimensions(variants)).toEqual([{ label: 'Size', values: ['S', 'M', 'L'] }]);
+    const detail: ProductDetailPageData = { status: 'success', product: { ...product, variants }, settings };
+    const data = new BehaviorSubject({ productDetail: detail });
+    TestBed.configureTestingModule({ imports: [ProductDetail], providers: [provideRouter([]), { provide: ActivatedRoute, useValue: { data, snapshot: { data: data.value } } }] });
+    const fixture = TestBed.createComponent(ProductDetail);
+    fixture.detectChanges();
+    const element: HTMLElement = fixture.nativeElement;
+    const buttons = Array.from(element.querySelectorAll('.variants button')) as HTMLButtonElement[];
+    expect(buttons.map(button => button.textContent?.trim())).toEqual(['Size: S', 'Size: M', 'Size: L']);
+    expect(element.textContent).toContain('Size: S, M, L');
+    buttons[0].click();
+    fixture.detectChanges();
+    expect(element.querySelector('legend')?.textContent).toContain('Size: S');
+    expect(element.querySelector('legend')?.textContent).not.toContain('Áo dài Hoa Hồng');
+    expect(fixture.componentInstance.inquiryText()).toContain('Size: S (ADD7-S)');
+  });
+  it('does not invent sizes from unrelated name or SKU suffixes', () => {
+    expect(variantLabel({ ...product.variants[0], name: 'Áo dài Hoa Hồng (mới)', sku: 'ADD7-X', attributesJson: null })).toBe('Áo dài Hoa Hồng (mới)');
+    expect(variantLabel({ ...product.variants[0], name: 'Áo dài (custom)', sku: 'AO-custom', attributesJson: null })).toBe('Size: custom');
   });
   it('sorts sizes deterministically without mutating input', () => {
     const sizes = Object.freeze(['zeta', 'xxl', 'M', 'xs', 'L', 'S', 'XL', 'XXS', 'alpha', 'm']);

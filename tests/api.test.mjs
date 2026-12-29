@@ -144,7 +144,10 @@ test('local D1 catalog integration', { timeout: 120000 }, async (t) => {
        ('test-cotton-h', 'prod-cotton-tee', 'H', '{"size":"m","color":"Red"}', 1),
        ('test-cotton-i', 'prod-cotton-tee', 'I', '{"size":"xs","color":"Blue"}', 1),
        ('test-cotton-j', 'prod-cotton-tee', 'J', '{"size":"zeta"}', 1),
-       ('test-cotton-k', 'prod-cotton-tee', 'K', '{"size":"alpha"}', 1);
+       ('test-cotton-k', 'prod-cotton-tee', 'K', '{"size":"alpha"}', 1),
+       ('test-wide-s', 'prod-wide-trousers', 'Wide Trousers (S)', NULL, 1),
+       ('test-wide-m', 'prod-wide-trousers', 'Wide Trousers (M)', NULL, 1),
+       ('test-wide-l', 'prod-wide-trousers', 'Wide Trousers (L)', NULL, 1);
       INSERT INTO product_variant_images (variant_id, image_id, position) VALUES
         ('variant-linen-shirt-l', 'test-image-later', 0),
         ('variant-linen-shirt-l', 'test-image-http', 1),
@@ -216,7 +219,7 @@ test('local D1 catalog integration', { timeout: 120000 }, async (t) => {
         assert.deepEqual(all.items.map(({ primaryImage, sizes }) => ({ primaryImage, sizes })), [
           { primaryImage: null, sizes: ['xs', 'S', 'm', 'XL', 'alpha', 'zeta'] },
           { primaryImage: { url: 'https://cdn2-retail-images.kiotviet.vn/synthetic-first.jpg', altText: 'Synthetic' }, sizes: ['M', 'L'] },
-          { primaryImage: null, sizes: [] },
+          { primaryImage: null, sizes: ['S', 'M', 'L'] },
         ]);
         const page = await get('/api/products?page=2&pageSize=1');
         assert.deepEqual(page.items[0], all.items[1]);
@@ -240,6 +243,10 @@ test('local D1 catalog integration', { timeout: 120000 }, async (t) => {
         assert.equal(product.variants.find((variant) => variant.id === 'variant-linen-shirt-m').description, null);
         assert.deepEqual(product.variants.find((variant) => variant.id === 'variant-linen-shirt-l').images.map((image) => image.id), ['test-image-later', 'test-image-first']);
         assert.deepEqual(product.variants.find((variant) => variant.id === 'variant-linen-shirt-m').images, product.images);
+        const trousers = await get('/api/products/wide-trousers');
+        for (const [id, size] of [['test-wide-s', 'S'], ['test-wide-m', 'M'], ['test-wide-l', 'L']]) {
+          assert.equal(trousers.variants.find((variant) => variant.id === id).attributesJson, JSON.stringify({ size }));
+        }
         assert.deepEqual(product.categories.map((category) => category.slug).sort(), ['clothing', 'tops']);
         for (const path of ['/api/products/missing', '/api/products/hidden-bag', '/api/products/inactive-hat']) {
           assert.equal((await get(path, 404)).error.code, 'NOT_FOUND');

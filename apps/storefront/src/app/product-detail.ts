@@ -6,6 +6,7 @@ import { LanguageService } from './language';
 import type { AnalyticsChatChannel } from './analytics-transport';
 import { StorefrontAnalytics } from './storefront-analytics';
 import { compareGarmentSizes, sortGarmentSizes } from '../../../shared/garment-sizes';
+import { variantAttributes } from '../../../shared/variant-attributes';
 
 export type ProductDetailPageData =
   | { status: 'success'; product: ProductDetailData; settings: StoreSettings | null }
@@ -13,23 +14,14 @@ export type ProductDetailPageData =
 
 type Variant = ProductDetailData['variants'][number];
 
-function variantAttributes(variant: Variant): { label: string; value: string }[] {
-  if (!variant.attributesJson) return [];
-  try {
-    const attributes: unknown = JSON.parse(variant.attributesJson);
-    if (!attributes || typeof attributes !== 'object' || Array.isArray(attributes)) return [];
-    return Object.entries(attributes).flatMap(([rawLabel, rawValue]) => {
-      const label = rawLabel.trim();
-      const value = typeof rawValue === 'string' || typeof rawValue === 'number' && Number.isFinite(rawValue) ? String(rawValue).trim() : '';
-      return label && value ? [{ label, value }] : [];
-    });
-  } catch { return []; }
+function displayLabel(label: string): string {
+  return label[0].toLocaleUpperCase() + label.slice(1);
 }
 
 export function variantLabel(variant: Variant): string {
   if (variant.customName?.trim()) return variant.customName.trim();
   const attributes = variantAttributes(variant);
-  return attributes.length ? attributes.map(({ label, value }) => `${label}: ${value}`).join(' / ') : variant.name;
+  return attributes.length ? attributes.map(({ label, value }) => `${displayLabel(label)}: ${value}`).join(' / ') : variant.name;
 }
 
 export function sortVariants(variants: readonly Variant[]): Variant[] {
@@ -46,7 +38,7 @@ export function variantDimensions(variants: readonly Variant[]): { label: string
   for (const variant of variants) {
     for (const { label, value } of variantAttributes(variant)) {
       const key = label.toLocaleLowerCase();
-      const dimension = dimensions.get(key) ?? { label: label[0].toLocaleUpperCase() + label.slice(1), values: [], seen: new Set<string>() };
+      const dimension = dimensions.get(key) ?? { label: displayLabel(label), values: [], seen: new Set<string>() };
       if (!dimension.seen.has(value.toLocaleLowerCase())) { dimension.seen.add(value.toLocaleLowerCase()); dimension.values.push(value); }
       dimensions.set(key, dimension);
     }
